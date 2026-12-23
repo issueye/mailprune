@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	gui "github.com/egoist/mygo/ui"
 	components "github.com/oneo-me/onevra/source/components"
@@ -42,14 +41,14 @@ func (s *uiState) bulkBar(c *gui.Context) {
 	ids := s.checkedIDs()
 	gui.Column(c).FillWidth().Padding(0, 16, 8, 16).Gap(6).Children(func() {
 		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
-			gui.Text(c, fmt.Sprintf("已选 %d 封", len(ids))).FontSize(12).
+			gui.Text(c, fmt.Sprintf("已选 %d 封", len(ids))).FontSize(fontMeta).
 				TextColor(t.TextMuted).Grow(1)
-			if components.Button(c, "已读", components.ButtonSecondary).Clicked() && len(ids) > 0 {
+			if components.Button(c, "已读", components.ButtonGhost).Clicked() && len(ids) > 0 {
 				s.doOp("已标记已读", func() error {
 					return s.app.Mailbox.MarkSeen(context.Background(), ids, true)
 				})
 			}
-			more := iconButton(c, iconMore, "批量操作", components.ButtonSecondary)
+			more := iconButton(c, iconMore, "批量操作", components.ButtonGhost)
 			more.PopoverMenuButton(func(m *gui.Menu) {
 				if m.Item("未读").Disabled(len(ids) == 0).Chosen() {
 					s.doOp("已标记未读", func() error {
@@ -83,8 +82,8 @@ func (s *uiState) bulkBar(c *gui.Context) {
 		})
 		if s.viewAccountID != 0 && len(ids) > 0 && s.showBulkMove {
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
-				icon(c, iconMove, 14, t.TextMuted)
-				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
+				icon(c, iconMove, 16, t.TextMuted)
+				gui.Text(c, "移动到").FontSize(fontMeta).TextColor(t.TextMuted)
 				s.moveDropdown(c, &s.bulkMoveChoice, s.folders, 0, func(f mailbox.Folder) {
 					s.doOp("已移动", func() error {
 						return s.app.Mailbox.MoveMessages(
@@ -108,7 +107,7 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 			if m.Message.Seen {
 				seenLabel = "标为未读"
 			}
-			if components.Button(c, seenLabel, components.ButtonSecondary).Clicked() {
+			if components.Button(c, seenLabel, components.ButtonGhost).Clicked() {
 				s.doOp("已更新已读状态", func() error {
 					return s.app.Mailbox.MarkSeen(context.Background(),
 						[]int64{m.ID}, !m.Message.Seen)
@@ -118,13 +117,13 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 			if m.Message.Flagged {
 				starIcon, starLabel = iconStarFill, "取消星标"
 			}
-			if iconButton(c, starIcon, starLabel, components.ButtonSecondary).Clicked() {
+			if iconButton(c, starIcon, starLabel, components.ButtonGhost).Clicked() {
 				s.doOp("已更新星标", func() error {
 					return s.app.Mailbox.SetFlagged(context.Background(),
 						[]int64{m.ID}, !m.Message.Flagged)
 				})
 			}
-			more := iconButton(c, iconMore, "更多操作", components.ButtonSecondary)
+			more := iconButton(c, iconMore, "更多操作", components.ButtonGhost)
 			more.PopoverMenuButton(func(menu *gui.Menu) {
 				if menu.Item("全部回复").Chosen() {
 					s.openReply(m, true)
@@ -163,14 +162,14 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 				}
 			}, gui.PopoverMenuButtonOptions{At: gui.AnchorBottomEnd, Self: gui.AnchorTopEnd})
 			if s.confirmMsgDelete == m.ID {
-				gui.Text(c, "确认删除？").FontSize(12)
-				if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
+				gui.Text(c, "确认删除？").FontSize(fontMeta)
+				if components.Button(c, "确认删除", components.ButtonGhost).Clicked() {
 					s.doOp("已删除", func() error {
 						return s.app.Mailbox.DeleteMessages(
 							context.Background(), []int64{m.ID})
 					})
 				}
-				if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
+				if components.Button(c, "取消", components.ButtonGhost).Clicked() {
 					s.confirmMsgDelete = 0
 				}
 			}
@@ -178,8 +177,8 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 		if s.showMovePicker && len(s.moveTargets) > 0 {
 			t := c.Theme()
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
-				icon(c, iconMove, 14, t.TextMuted)
-				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
+				icon(c, iconMove, 16, t.TextMuted)
+				gui.Text(c, "移动到").FontSize(fontMeta).TextColor(t.TextMuted)
 				s.moveDropdown(c, &s.moveChoice, s.moveTargets, m.FolderID, func(f mailbox.Folder) {
 					s.doOp("已移动到"+folderLabel(f, false), func() error {
 						return s.app.Mailbox.MoveMessages(
@@ -227,10 +226,10 @@ func (s *uiState) moveDropdown(c *gui.Context, choice *string, folders []mailbox
 func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	pending, conflict := s.app.Mailbox.PendingOpCounts()
-	row := gui.Row(c).Key("pending-row").FillWidth().Padding(7, 10).Radius(8).
-		Gap(9).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+	row := gui.Row(c).Key("pending-row").FillWidth().Padding(6, 8).Radius(6).
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
 	if s.showPending {
-		row.Background(t.Background.Mix(t.Accent, 0.12))
+		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
@@ -242,16 +241,10 @@ func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 				label.Bold()
 			}
 			if conflict > 0 {
-				gui.Box(c).Padding(1, 7).Radius(9).Background(t.Danger).Children(func() {
-					gui.Text(c, strconv.Itoa(conflict)).FontSize(10).Bold().
-						TextColor(t.AccentText)
-				})
+				countBadge(c, conflict, true)
 			}
 			if pending > 0 {
-				gui.Box(c).Padding(1, 7).Radius(9).Background(t.Accent).Children(func() {
-					gui.Text(c, strconv.Itoa(pending)).FontSize(10).Bold().
-						TextColor(t.AccentText)
-				})
+				countBadge(c, pending, false)
 			}
 		}
 	})
@@ -293,45 +286,45 @@ func (s *uiState) pendingPane(c *gui.Context) {
 		gui.Column(c).Padding(20, 16).Gap(6).Children(func() {
 			gui.Text(c, "没有待同步的操作").Bold()
 			gui.Text(c, "离线做的已读/星标/移动/删除会出现在这里，联网后自动回放。").
-				FontSize(12).TextColor(t.TextMuted)
+				FontSize(fontMeta).TextColor(t.TextMuted)
 		})
 		return
 	}
 	gui.Scroll(c).Grow(1).FillWidth().Children(func() {
-		gui.Column(c).FillWidth().Padding(8, 16).Gap(10).Children(func() {
+		gui.Column(c).FillWidth().Padding(8, 16).Gap(8).Children(func() {
 			for _, op := range s.pendingOps {
 				op := op
 				gui.Column(c).Key(fmt.Sprintf("pending-%d", op.ID)).FillWidth().
-					Padding(10, 12).Radius(10).Gap(4).Background(t.Background).
-					Border(1, t.Border).Children(func() {
+					Padding(8, 0).Gap(4).Children(func() {
+					hairline(c)
 					subject := op.Subject
 					if subject == "" {
 						subject = "（无主题）"
 					}
 					gui.Text(c, opLabel(op)+" · "+subject).Bold().SingleLine()
-					gui.Text(c, op.AccountEmail+" · "+op.FolderName).FontSize(12).
+					gui.Text(c, op.AccountEmail+" · "+op.FolderName).FontSize(fontMeta).
 						TextColor(t.TextMuted).SingleLine()
 					if op.State == mailbox.OpConflict {
-						gui.Text(c, "冲突 · 待处理").FontSize(12).TextColor(t.Danger)
+						gui.Text(c, "冲突 · 待处理").FontSize(fontMeta).TextColor(t.Danger)
 					} else {
 						state := "待同步"
 						if op.Attempts > 0 {
 							state = fmt.Sprintf("待同步 · 已尝试 %d 次", op.Attempts)
 						}
-						gui.Text(c, state).FontSize(12)
+						gui.Text(c, state).FontSize(fontMeta)
 					}
 					if op.LastError != "" {
-						gui.Text(c, op.LastError).FontSize(11).TextColor(t.Danger)
+						gui.Text(c, op.LastError).FontSize(fontMeta).TextColor(t.Danger)
 					}
 					gui.Row(c).Gap(6).Children(func() {
-						if components.Button(c, "重试", components.ButtonSecondary).Clicked() {
+						if components.Button(c, "重试", components.ButtonGhost).Clicked() {
 							s.retryPendingOp(op)
 						}
 						dismiss := "取消操作"
 						if op.State == mailbox.OpConflict {
 							dismiss = "忽略冲突"
 						}
-						if components.Button(c, dismiss, components.ButtonOutline).Clicked() {
+						if components.Button(c, dismiss, components.ButtonGhost).Clicked() {
 							_ = s.app.Mailbox.DismissPendingOp(context.Background(), op.ID)
 							s.note = "已取消该操作，下次同步以服务器为准"
 							s.refresh()

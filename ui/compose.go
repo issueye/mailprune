@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -376,44 +375,43 @@ func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
 		if panelH < 420 {
 			panelH = 420
 		}
-		gui.Column(c).Width(panelW).Height(panelH).Padding(18, 20).Radius(16).Gap(10).
+		gui.Column(c).Width(panelW).Height(panelH).Padding(16).Radius(12).Gap(8).
 			Background(t.Surface).Border(1, t.Border).Children(func() {
 			gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
-				icon(c, iconPen, 16, t.Accent)
-				gui.Text(c, "写邮件").FontSize(16).Bold().Grow(1)
+				icon(c, iconPen, 16, t.TextMuted)
+				gui.Text(c, "写邮件").FontSize(fontTitle).Bold().Grow(1)
 				if s.composeDirty() {
-					gui.Text(c, "未保存").FontSize(11).TextColor(t.TextMuted)
+					gui.Text(c, "未保存").FontSize(fontMeta).TextColor(t.TextMuted)
 				} else if s.cDraftID != 0 {
-					gui.Text(c, "草稿已保存").FontSize(11).TextColor(t.TextMuted)
+					gui.Text(c, "草稿已保存").FontSize(fontMeta).TextColor(t.TextMuted)
 				}
-				if iconButton(c, iconX, "关闭", components.ButtonSecondary).
+				if iconButton(c, iconX, "关闭", components.ButtonGhost).
 					Disabled(s.cSending).Clicked() {
 					s.requestCloseCompose()
 				}
 			})
 			if s.cConfirmClose {
-				gui.Column(c).FillWidth().Padding(10, 12).Radius(10).Gap(8).
-					Background(t.Background.Mix(t.Accent, 0.10)).
-					Border(1, t.Border).Children(func() {
+				gui.Column(c).FillWidth().Padding(8, 12).Radius(8).Gap(8).
+					Background(t.Background.Mix(t.Accent, 0.07)).Children(func() {
 					gui.Text(c, "有未保存的修改，关闭前如何处理？").Bold()
 					gui.Text(c, "放弃只丢弃未保存的修改，已自动保存的草稿会保留。").
-						FontSize(12).TextColor(t.TextMuted)
+						FontSize(fontMeta).TextColor(t.TextMuted)
 					gui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-						if components.Button(c, "保存草稿并关闭", components.ButtonPrimary).Clicked() {
+						if components.Button(c, "保存草稿并关闭", components.ButtonGhost).Clicked() {
 							s.saveDraft(false)
 							s.closeCompose()
 						}
-						if components.Button(c, "放弃修改", components.ButtonOutline).Clicked() {
+						if components.Button(c, "放弃修改", components.ButtonGhost).Clicked() {
 							s.closeCompose()
 						}
-						if components.Button(c, "继续编辑", components.ButtonSecondary).Clicked() {
+						if components.Button(c, "继续编辑", components.ButtonGhost).Clicked() {
 							s.cConfirmClose = false
 						}
 					})
 				})
 			}
 			gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
-				gui.Text(c, "发件人").Width(52)
+				gui.Text(c, "发件人").Width(52).FontSize(fontMeta).TextColor(t.TextMuted)
 				emails := make([]string, 0, len(s.accounts))
 				for _, v := range s.accounts {
 					emails = append(emails, v.Account.Settings.Email)
@@ -433,7 +431,7 @@ func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
 			composeField(c, "密送", &s.cBcc, "")
 			composeField(c, "主题", &s.cSubject, "")
 			gui.Row(c).FillWidth().Grow(1).Gap(8).Children(func() {
-				gui.Text(c, "正文").Width(52)
+				gui.Text(c, "正文").Width(52).FontSize(fontMeta).TextColor(t.TextMuted)
 				components.TextBox(c, &s.cBody, components.TextBoxOptions{Multiline: true}).
 					Grow(1).FillHeight()
 			})
@@ -443,25 +441,25 @@ func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
 					for i, att := range s.cAttachments {
 						i, att := i, att
 						total += att.Size
-						gui.Row(c).Key(fmt.Sprintf("catt-%d", i)).Padding(4, 8).Radius(8).
+						gui.Row(c).Key(fmt.Sprintf("catt-%d", i)).Padding(4, 8).Radius(6).
 							Gap(6).Background(t.Background).AlignItems(gui.Center).Children(func() {
 							icon(c, iconClip, 13, t.TextMuted)
-							gui.Text(c, att.Filename+" · "+fmtSize(att.Size)).FontSize(12)
-							if iconButton(c, iconX, "移除附件", components.ButtonSecondary).Clicked() {
+							gui.Text(c, att.Filename+" · "+fmtSize(att.Size)).FontSize(fontMeta)
+							if iconButton(c, iconX, "移除附件", components.ButtonGhost).Clicked() {
 								s.cAttachments = append(s.cAttachments[:i], s.cAttachments[i+1:]...)
 							}
 						})
 					}
-					gui.Text(c, "共 "+fmtSize(total)).FontSize(11).TextColor(t.TextMuted)
+					gui.Text(c, "共 "+fmtSize(total)).FontSize(fontMeta).TextColor(t.TextMuted)
 				})
 			}
 			if s.cErr != "" {
-				gui.Text(c, s.cErr).FontSize(12).TextColor(t.Danger)
+				gui.Text(c, s.cErr).FontSize(fontMeta).TextColor(t.Danger)
 			}
 			gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Wrap().Children(func() {
 				components.TextBox(c, &s.cAttachPath, components.TextBoxOptions{}).
 					Width(240).Placeholder("附件路径（或点选择）")
-				if components.Button(c, "添加附件", components.ButtonSecondary).Clicked() {
+				if components.Button(c, "添加附件", components.ButtonGhost).Clicked() {
 					if strings.TrimSpace(s.cAttachPath) != "" {
 						s.addAttachmentPath(s.cAttachPath)
 					} else {
@@ -469,7 +467,7 @@ func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
 					}
 				}
 				gui.Spacer(c)
-				if components.Button(c, "存草稿", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
+				if components.Button(c, "存草稿", components.ButtonGhost).Disabled(s.cSending).Clicked() {
 					s.saveDraft(true)
 				}
 				sendLabel := "发送"
@@ -485,8 +483,9 @@ func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
 }
 
 func composeField(c *gui.Context, label string, value *string, placeholder string) {
+	t := c.Theme()
 	gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
-		gui.Text(c, label).Width(52)
+		gui.Text(c, label).Width(52).FontSize(fontMeta).TextColor(t.TextMuted)
 		components.TextBox(c, value, components.TextBoxOptions{}).
 			Grow(1).Placeholder(placeholder)
 	})
@@ -509,12 +508,15 @@ func (s *uiState) isDraftsView() bool {
 func (s *uiState) draftRows(c *gui.Context) {
 	t := c.Theme()
 	gui.Column(c).FillWidth().Padding(4, 16, 8, 16).Gap(6).Children(func() {
-		gui.Text(c, "本地草稿").FontSize(12).Bold().TextColor(t.TextMuted)
+		gui.Text(c, "本地草稿").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 		for _, draft := range s.drafts {
 			draft := draft
 			row := gui.Row(c).Key(fmt.Sprintf("draft-%d", draft.ID)).FillWidth().
-				Padding(8, 10).Radius(8).Gap(8).AlignItems(gui.Center).
-				Background(t.Background).Focusable().Cursor(gui.CursorPointer)
+				Padding(8, 8).Radius(6).Gap(8).AlignItems(gui.Center).
+				Focusable().Cursor(gui.CursorPointer)
+			if row.Hovered() {
+				row.Background(t.SurfaceHover)
+			}
 			row.Children(func() {
 				gui.Column(c).Grow(1).Gap(0).Children(func() {
 					subject := draft.Subject
@@ -522,16 +524,16 @@ func (s *uiState) draftRows(c *gui.Context) {
 						subject = "（无主题）"
 					}
 					gui.Row(c).Gap(6).AlignItems(gui.Center).Children(func() {
-						icon(c, iconDraft, 14, t.TextMuted)
+						icon(c, iconDraft, 16, t.TextMuted)
 						gui.Text(c, subject).SingleLine()
 					})
 					sub := draft.To
 					if draft.Dirty {
 						sub += " · 待同步"
 					}
-					gui.Text(c, sub).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					gui.Text(c, sub).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 				})
-				gui.Text(c, fmtTime(draft.UpdatedAt)).FontSize(11).TextColor(t.TextMuted)
+				gui.Text(c, fmtTime(draft.UpdatedAt)).FontSize(fontMeta).TextColor(t.TextMuted)
 			})
 			if row.Clicked() {
 				s.openCompose(mailbox.DraftInput{
@@ -550,10 +552,10 @@ func (s *uiState) draftRows(c *gui.Context) {
 func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	pending := s.app.Mailbox.OutboxPending()
-	row := gui.Row(c).Key("outbox-row").FillWidth().Padding(7, 10).Radius(8).
-		Gap(9).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+	row := gui.Row(c).Key("outbox-row").FillWidth().Padding(6, 8).Radius(6).
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
 	if s.showOutbox {
-		row.Background(t.Background.Mix(t.Accent, 0.12))
+		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
@@ -565,10 +567,7 @@ func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 				label.Bold()
 			}
 			if pending > 0 {
-				gui.Box(c).Padding(1, 7).Radius(9).Background(t.Accent).Children(func() {
-					gui.Text(c, strconv.Itoa(pending)).FontSize(10).Bold().
-						TextColor(t.AccentText)
-				})
+				countBadge(c, pending, false)
 			}
 		}
 	})
@@ -606,41 +605,41 @@ func (s *uiState) outboxPane(c *gui.Context) {
 		gui.Column(c).Padding(20, 16).Gap(6).Children(func() {
 			gui.Text(c, "发件箱是空的").Bold()
 			gui.Text(c, "发送失败或离线排队的邮件会出现在这里，不会自动重复发送。").
-				FontSize(12).TextColor(t.TextMuted)
+				FontSize(fontMeta).TextColor(t.TextMuted)
 		})
 		return
 	}
 	gui.Scroll(c).Grow(1).FillWidth().Children(func() {
-		gui.Column(c).FillWidth().Padding(8, 16).Gap(10).Children(func() {
+		gui.Column(c).FillWidth().Padding(8, 16).Gap(8).Children(func() {
 			for _, item := range s.outbox {
 				item := item
 				gui.Column(c).Key(fmt.Sprintf("outbox-%d", item.ID)).FillWidth().
-					Padding(10, 12).Radius(10).Gap(4).Background(t.Background).
-					Border(1, t.Border).Children(func() {
+					Padding(8, 0).Gap(4).Children(func() {
+					hairline(c)
 					subject := item.Subject
 					if subject == "" {
 						subject = "（无主题）"
 					}
 					gui.Text(c, subject).Bold().SingleLine()
-					gui.Text(c, item.Recipients).FontSize(12).
+					gui.Text(c, item.Recipients).FontSize(fontMeta).
 						TextColor(t.TextMuted).SingleLine()
-					gui.Text(c, outboxStateLabel(item)).FontSize(12)
+					gui.Text(c, outboxStateLabel(item)).FontSize(fontMeta)
 					if item.LastError != "" {
-						gui.Text(c, item.LastError).FontSize(11).TextColor(t.Danger)
+						gui.Text(c, item.LastError).FontSize(fontMeta).TextColor(t.Danger)
 					}
 					gui.Row(c).Gap(6).Children(func() {
 						if item.State == mailbox.OutboxFailed ||
 							item.State == mailbox.OutboxUncertain {
 							if s.confirmRetry == item.ID {
-								gui.Text(c, "可能重复投递，确认重试？").FontSize(12)
-								if components.Button(c, "确认重试", components.ButtonPrimary).Clicked() {
+								gui.Text(c, "可能重复投递，确认重试？").FontSize(fontMeta)
+								if components.Button(c, "确认重试", components.ButtonGhost).Clicked() {
 									s.confirmRetry = 0
 									s.retryOutbox(item.ID)
 								}
-								if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
+								if components.Button(c, "取消", components.ButtonGhost).Clicked() {
 									s.confirmRetry = 0
 								}
-							} else if components.Button(c, "重试", components.ButtonSecondary).Clicked() {
+							} else if components.Button(c, "重试", components.ButtonGhost).Clicked() {
 								if item.State == mailbox.OutboxUncertain {
 									s.confirmRetry = item.ID
 								} else {
@@ -649,7 +648,7 @@ func (s *uiState) outboxPane(c *gui.Context) {
 							}
 						}
 						if item.State != mailbox.OutboxSending {
-							if components.Button(c, "删除", components.ButtonOutline).Clicked() {
+							if components.Button(c, "删除", components.ButtonGhost).Clicked() {
 								_ = s.app.Mailbox.DiscardOutbox(context.Background(), item.ID)
 								s.refresh()
 							}

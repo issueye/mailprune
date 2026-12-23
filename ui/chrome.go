@@ -46,11 +46,11 @@ func (s *uiState) windowControls(c *gui.Context) {
 		{iconX, "关闭窗口", func() { s.requestClose() }},
 	} {
 		ctl := ctl
-		b := gui.ButtonBase(c).Label(ctl.label).Padding(7, 10).Radius(7)
+		b := gui.ButtonBase(c).Label(ctl.label).Padding(6, 10).Radius(6)
 		if b.Hovered() {
 			b.Background(t.SurfaceHover)
 		}
-		b.Children(func() { icon(c, ctl.svg, 14, t.TextMuted) })
+		b.Children(func() { icon(c, ctl.svg, 16, t.TextMuted) })
 		if b.Clicked() {
 			ctl.fn()
 		}
@@ -76,7 +76,7 @@ func (s *uiState) requestClose() {
 // hours, theme and close-to-tray switches live here so the bar
 // itself never overflows.
 func (s *uiState) headerOverflow(c *gui.Context) {
-	more := iconButton(c, iconMore, "更多设置", components.ButtonSecondary)
+	more := iconButton(c, iconMore, "更多设置", components.ButtonGhost)
 	more.PopoverMenuButton(func(m *gui.Menu) {
 		notifyLabel := "通知开"
 		if !s.app.Mailbox.NotifyPrefs.Enabled {
@@ -115,7 +115,6 @@ func (s *uiState) headerOverflow(c *gui.Context) {
 // bodyView renders the message body: sanitized HTML in the WebView
 // when available, plain text otherwise or when toggled.
 func (s *uiState) bodyView(c *gui.Context, m *mailbox.Message) {
-	t := c.Theme()
 	if s.mailView == nil || s.plainText {
 		body := m.Message.BodyText
 		switch {
@@ -139,8 +138,7 @@ func (s *uiState) bodyView(c *gui.Context, m *mailbox.Message) {
 			m.Message.ImagesAllowed, s.dark)
 		s.mailView.Page().LoadHTML(doc, "about:blank")
 	}
-	gui.WebView(c, s.mailView).Grow(1).MinHeight(260).FillWidth().
-		Radius(8).Border(1, t.Border)
+	gui.WebView(c, s.mailView).Grow(1).MinHeight(260).FillWidth().Radius(6)
 }
 
 // setupWebView creates the untrusted body WebView: no Go bridge,

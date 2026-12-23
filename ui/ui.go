@@ -608,11 +608,11 @@ func (s *uiState) view(c *gui.Context) {
 	gui.Column(c).FillWidth().FillHeight().Background(t.Background).Children(func() {
 		s.header(c)
 		if s.notifyBanner != "" {
-			gui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(gui.Center).
-				Background(t.Background.Mix(t.Accent, 0.14)).Children(func() {
-				icon(c, iconBell, 15, t.Accent)
-				gui.Text(c, s.notifyBanner).FontSize(12).Grow(1).SingleLine()
-				if components.Button(c, "知道了", components.ButtonSecondary).Clicked() {
+			gui.Row(c).FillWidth().Padding(6, 16).Gap(8).AlignItems(gui.Center).
+				Background(t.Background.Mix(t.Accent, 0.07)).Children(func() {
+				icon(c, iconBell, 16, t.TextMuted)
+				gui.Text(c, s.notifyBanner).FontSize(fontMeta).Grow(1).SingleLine()
+				if components.Button(c, "知道了", components.ButtonGhost).Clicked() {
 					s.notifyBanner = ""
 				}
 			})
@@ -632,7 +632,7 @@ func (s *uiState) view(c *gui.Context) {
 		if s.loadErr != "" {
 			gui.Column(c).Padding(20).Gap(10).Children(func() {
 				gui.Text(c, "加载失败："+s.loadErr).TextColor(t.Danger)
-				if components.Button(c, "重试", components.ButtonSecondary).Clicked() {
+				if components.Button(c, "重试", components.ButtonGhost).Clicked() {
 					s.refresh()
 				}
 			})
@@ -640,10 +640,10 @@ func (s *uiState) view(c *gui.Context) {
 		}
 		if len(s.accounts) == 0 {
 			gui.Column(c).Grow(1).FillWidth().Padding(40).Gap(12).Children(func() {
-				gui.Text(c, "还没有账号").FontSize(20).Bold()
+				gui.Text(c, "还没有账号").FontSize(fontTitle).Bold()
 				gui.Text(c, "点「添加账号」，选服务商预设，填邮箱与授权码，连接测试通过后保存。邮件只同步到本机。").
 					TextColor(t.TextMuted)
-				if components.Button(c, "添加账号", components.ButtonPrimary).Clicked() {
+				if components.Button(c, "添加账号", components.ButtonGhost).Clicked() {
 					s.showForm = true
 				}
 			})
@@ -670,7 +670,7 @@ func (s *uiState) view(c *gui.Context) {
 		s.accountModalView(c, width)
 		s.composeModalView(c, width, height)
 		if s.note != "" {
-			gui.Text(c, s.note).FontSize(11).TextColor(t.TextMuted).Padding(6, 14)
+			gui.Text(c, s.note).FontSize(fontMeta).TextColor(t.TextMuted).Padding(6, 16)
 		}
 	})
 }
@@ -680,18 +680,18 @@ func (s *uiState) view(c *gui.Context) {
 // controls on one draggable row; double-click toggles maximize.
 func (s *uiState) header(c *gui.Context) {
 	t := c.Theme()
-	row := gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(10).Padding(8, 8, 8, 14).
+	row := gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Padding(6, 8, 6, 16).
 		Background(t.Surface).DragWindow()
 	if row.WindowDoubleClicked() && s.win != nil {
 		s.win.ToggleMaximize()
 	}
 	row.Children(func() {
-		gui.Box(c).Size(28, 28).Radius(8).Center().Background(t.Accent).Children(func() {
+		gui.Box(c).Size(24, 24).Radius(6).Center().Background(t.Accent).Children(func() {
 			gui.Text(c, "M").Bold().TextColor(t.AccentText)
 		})
 		gui.Column(c).Gap(0).Children(func() {
-			gui.Text(c, "MailPrune").FontSize(15).Bold()
-			gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(11).TextColor(t.TextMuted)
+			gui.Text(c, "MailPrune").FontSize(fontBody).Bold()
+			gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(fontMeta).TextColor(t.TextMuted)
 		})
 		gui.Spacer(c)
 		placeholder := "搜索全部账号"
@@ -700,9 +700,10 @@ func (s *uiState) header(c *gui.Context) {
 				placeholder = "搜索 " + v.Account.Settings.Email
 			}
 		}
-		components.TextBox(c, &s.search, components.TextBoxOptions{}).
-			Width(220).Placeholder(placeholder)
-		if iconButton(c, iconSearch, "搜索", components.ButtonSecondary).Clicked() {
+		components.TextBox(c, &s.search, components.TextBoxOptions{LeadingIcon: iconSearch}).
+			Width(220).Placeholder(placeholder).
+			Background(t.Background).Border(0, gui.Color{})
+		if iconButton(c, iconSearch, "搜索", components.ButtonGhost).Clicked() {
 			s.listLimit = pageSize
 			s.searchApplied = strings.TrimSpace(s.search)
 			s.selectedMsg = 0
@@ -710,7 +711,7 @@ func (s *uiState) header(c *gui.Context) {
 			s.refresh()
 		}
 		if s.searchApplied != "" {
-			if components.Button(c, "清除", components.ButtonSecondary).Clicked() {
+			if components.Button(c, "清除", components.ButtonGhost).Clicked() {
 				s.listLimit = pageSize
 				s.search, s.searchApplied = "", ""
 				s.refresh()
@@ -720,7 +721,7 @@ func (s *uiState) header(c *gui.Context) {
 		if s.syncing {
 			syncLabel = "同步中…"
 		}
-		if iconButton(c, iconSync, syncLabel, components.ButtonSecondary).Clicked() {
+		if iconButton(c, iconSync, syncLabel, components.ButtonGhost).Clicked() {
 			s.syncNow()
 		}
 		if iconButton(c, iconPen, "写邮件", components.ButtonPrimary).Clicked() {
@@ -742,7 +743,7 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 	if narrow {
 		railWidth = 64
 	}
-	gui.Column(c).Width(railWidth).FillHeight().Padding(12, 10).Gap(6).
+	gui.Column(c).Width(railWidth).FillHeight().Padding(8).Gap(2).
 		Background(t.Background).Children(func() {
 		s.accountCard(c, narrow)
 		for _, f := range s.folders {
@@ -752,12 +753,12 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 		s.pendingRow(c, narrow)
 		gui.Spacer(c)
 		if !narrow {
-			gui.Column(c).Gap(2).Padding(8).Children(func() {
+			gui.Column(c).Gap(2).Padding(8, 8, 0, 8).Children(func() {
 				gui.Row(c).Gap(6).AlignItems(gui.Center).Children(func() {
 					gui.Box(c).Size(7, 7).Radius(4).Background(s.syncDotColor(c))
-					gui.Text(c, s.syncStatusLine()).FontSize(11).TextColor(t.TextMuted).Grow(1)
+					gui.Text(c, s.syncStatusLine()).FontSize(fontMeta).TextColor(t.TextMuted).Grow(1)
 				})
-				gui.Text(c, "凭据加密存于本机").FontSize(11).TextColor(t.TextMuted)
+				gui.Text(c, "凭据加密存于本机").FontSize(fontMeta).TextColor(t.TextMuted)
 			})
 		}
 	})
@@ -818,36 +819,36 @@ func avatar(c *gui.Context, label, color string, size float32) {
 // management modal (quick switching lives in its left column).
 func (s *uiState) accountCard(c *gui.Context, narrow bool) {
 	t := c.Theme()
-	row := gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(10).Gap(9).
+	row := gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(8).Gap(8).
 		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
 	if row.Hovered() || s.accountModal {
 		row.Background(t.Surface)
 	}
 	row.Children(func() {
 		if s.viewAccountID == 0 {
-			gui.Box(c).Size(32, 32).Radius(16).Center().Background(hexColor("#8a6d3b")).
-				Children(func() { icon(c, iconLayers, 17, gui.RGBA(255, 255, 255, 1)) })
+			gui.Box(c).Size(28, 28).Radius(14).Center().Background(hexColor("#8a6d3b")).
+				Children(func() { icon(c, iconLayers, 16, gui.RGBA(255, 255, 255, 1)) })
 			if !narrow {
 				gui.Column(c).Grow(1).Gap(0).Children(func() {
 					gui.Text(c, "统一收件箱").Bold().SingleLine()
 					gui.Text(c, fmt.Sprintf("%d 个账号 · 未读 %d", len(s.accounts), s.totalUnread())).
-						FontSize(11).TextColor(t.TextMuted).SingleLine()
+						FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 				})
-				icon(c, iconChevron, 15, t.TextMuted)
+				icon(c, iconChevron, 16, t.TextMuted)
 			}
 		} else if v := s.accountView(s.viewAccountID); v != nil {
 			name := v.Account.Settings.DisplayName
 			if name == "" {
 				name = v.Account.Settings.Email
 			}
-			avatar(c, strings.ToUpper(name[:1]), v.Color, 32)
+			avatar(c, strings.ToUpper(name[:1]), v.Color, 28)
 			if !narrow {
 				gui.Column(c).Grow(1).Gap(0).Children(func() {
 					gui.Text(c, name).Bold().SingleLine()
-					gui.Text(c, v.Account.Settings.Email).FontSize(11).
+					gui.Text(c, v.Account.Settings.Email).FontSize(fontMeta).
 						TextColor(t.TextMuted).SingleLine()
 				})
-				icon(c, iconChevron, 15, t.TextMuted)
+				icon(c, iconChevron, 16, t.TextMuted)
 			}
 		}
 	})
@@ -890,18 +891,18 @@ func (s *uiState) accountModalView(c *gui.Context, width float32) {
 			panelW = width - 48
 		}
 		stacked := panelW < 560
-		gui.Column(c).Width(panelW).MaxHeight(660).Padding(20).Radius(16).Gap(14).
+		gui.Column(c).Width(panelW).MaxHeight(660).Padding(16).Radius(12).Gap(12).
 			Background(t.Surface).Border(1, t.Border).Children(func() {
 			gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
-				icon(c, iconGear, 17, t.Accent)
-				gui.Text(c, "账号管理").FontSize(16).Bold().Grow(1)
-				if iconButton(c, iconX, "关闭", components.ButtonSecondary).Clicked() {
+				icon(c, iconGear, 16, t.TextMuted)
+				gui.Text(c, "账号管理").FontSize(fontTitle).Bold().Grow(1)
+				if iconButton(c, iconX, "关闭", components.ButtonGhost).Clicked() {
 					s.accountModal = false
 				}
 			})
-			body := gui.Row(c).FillWidth().Gap(14)
+			body := gui.Row(c).FillWidth().Gap(16)
 			if stacked {
-				body = gui.Column(c).FillWidth().Gap(14)
+				body = gui.Column(c).FillWidth().Gap(16)
 			}
 			body.Children(func() {
 				s.accountModalList(c, stacked)
@@ -933,7 +934,7 @@ func (s *uiState) accountModalList(c *gui.Context, stacked bool) {
 				v.Account.Settings.Email, accountStatusText(v), v.Unread)
 		}
 		gui.Row(c).FillWidth().Padding(8, 2).Children(func() {
-			if iconButton(c, iconPlus, "添加账号", components.ButtonSecondary).Clicked() {
+			if iconButton(c, iconPlus, "添加账号", components.ButtonGhost).Clicked() {
 				s.accountModal = false
 				s.editingID = 0
 				s.showForm = true
@@ -946,28 +947,26 @@ func (s *uiState) accountModalList(c *gui.Context, stacked bool) {
 
 func (s *uiState) manageRow(c *gui.Context, id int64, glyph, color, title, sub string, unread int) {
 	t := c.Theme()
-	row := gui.Row(c).Key(fmt.Sprintf("manage-%d", id)).FillWidth().Padding(7, 8).
-		Radius(8).Gap(9).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+	row := gui.Row(c).Key(fmt.Sprintf("manage-%d", id)).FillWidth().Padding(6, 8).
+		Radius(6).Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
 	if s.manageSelected == id {
-		row.Background(t.Background.Mix(t.Accent, 0.12))
+		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
 		if id == 0 {
 			gui.Box(c).Size(28, 28).Radius(14).Center().Background(hexColor(color)).
-				Children(func() { icon(c, iconLayers, 15, gui.RGBA(255, 255, 255, 1)) })
+				Children(func() { icon(c, iconLayers, 16, gui.RGBA(255, 255, 255, 1)) })
 		} else {
 			avatar(c, glyph, color, 28)
 		}
 		gui.Column(c).Grow(1).Gap(0).Children(func() {
-			gui.Text(c, title).FontSize(12).Bold().SingleLine()
-			gui.Text(c, sub).FontSize(11).TextColor(t.TextMuted).SingleLine()
+			gui.Text(c, title).FontSize(fontBody).Bold().SingleLine()
+			gui.Text(c, sub).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 		})
 		if unread > 0 {
-			gui.Box(c).Padding(1, 7).Radius(9).Background(t.Accent).Children(func() {
-				gui.Text(c, strconv.Itoa(unread)).FontSize(10).Bold().TextColor(t.AccentText)
-			})
+			countBadge(c, unread, false)
 		}
 	})
 	if row.Clicked() {
@@ -986,10 +985,10 @@ func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
 	}
 	col.Children(func() {
 		if s.manageSelected == 0 {
-			gui.Text(c, "统一收件箱").FontSize(15).Bold()
+			gui.Text(c, "统一收件箱").FontSize(fontBody).Bold()
 			gui.Text(c, fmt.Sprintf("聚合 %d 个账号的收件箱，未读 %d 封。列表行带账号色条与域名尾标，回复自动用原邮件所属账号。",
-				len(s.accounts), s.totalUnread())).FontSize(12).TextColor(t.TextMuted)
-			if iconButton(c, iconInbox, "切换到统一收件箱", components.ButtonPrimary).Clicked() {
+				len(s.accounts), s.totalUnread())).FontSize(fontMeta).TextColor(t.TextMuted)
+			if iconButton(c, iconInbox, "切换到统一收件箱", components.ButtonGhost).Clicked() {
 				s.accountModal = false
 				s.selectView(0)
 			}
@@ -1006,67 +1005,66 @@ func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
 			if name == "" {
 				name = set.Email
 			}
-			avatar(c, strings.ToUpper(name[:1]), v.Color, 36)
+			avatar(c, strings.ToUpper(name[:1]), v.Color, 32)
 			gui.Column(c).Grow(1).Gap(0).Children(func() {
-				gui.Text(c, name).FontSize(15).Bold().SingleLine()
-				gui.Text(c, set.Email).FontSize(12).TextColor(t.TextMuted).SingleLine()
+				gui.Text(c, name).FontSize(fontBody).Bold().SingleLine()
+				gui.Text(c, set.Email).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 			})
 		})
-		gui.Column(c).Gap(3).Padding(12).Radius(10).Background(t.Background).
-			Border(1, t.Border).Children(func() {
-			gui.Text(c, "状态").FontSize(11).Bold().TextColor(t.TextMuted)
-			gui.Text(c, accountStatusText(*v)).FontSize(12)
-			gui.Text(c, fmt.Sprintf("未读 %d 封 · 凭据 %s", v.Unread, v.Account.SecretMask)).FontSize(12)
-			gui.Text(c, "服务器").FontSize(11).Bold().TextColor(t.TextMuted)
+		gui.Column(c).Gap(4).Children(func() {
+			gui.Text(c, "状态").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
+			gui.Text(c, accountStatusText(*v)).FontSize(fontMeta)
+			gui.Text(c, fmt.Sprintf("未读 %d 封 · 凭据 %s", v.Unread, v.Account.SecretMask)).FontSize(fontMeta)
+			gui.Text(c, "服务器").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 			gui.Text(c, fmt.Sprintf("IMAP %s:%d · SMTP %s:%d", set.IMAPHost, set.IMAPPort, set.SMTPHost, set.SMTPPort)).
-				FontSize(12).TextColor(t.TextMuted)
+				FontSize(fontMeta).TextColor(t.TextMuted)
 		})
 		gui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-			if iconButton(c, iconMail, "切换到该账号", components.ButtonPrimary).Clicked() {
+			if iconButton(c, iconMail, "切换到该账号", components.ButtonGhost).Clicked() {
 				s.accountModal = false
 				s.selectView(v.Account.ID)
 			}
-			if iconButton(c, iconPen, "编辑", components.ButtonSecondary).Clicked() {
+			if iconButton(c, iconPen, "编辑", components.ButtonGhost).Clicked() {
 				s.openEditAccount(*v)
 			}
 			enableLabel := "停用同步"
 			if !v.Account.Enabled {
 				enableLabel = "启用同步"
 			}
-			if components.Button(c, enableLabel, components.ButtonSecondary).Clicked() {
+			if components.Button(c, enableLabel, components.ButtonGhost).Clicked() {
 				s.toggleAccountEnabled(*v)
 			}
 		})
 		if v.Status.NeedsReauth {
 			gui.Column(c).Gap(6).Children(func() {
-				gui.Text(c, "OAuth 授权已失效，重新授权后恢复同步。").FontSize(12).TextColor(t.Danger)
+				gui.Text(c, "OAuth 授权已失效，重新授权后恢复同步。").FontSize(fontMeta).TextColor(t.Danger)
 				components.TextBox(c, &s.reauthSecret, components.TextBoxOptions{}).
 					FillWidth().Placeholder("client_secret（如需）")
-				if components.Button(c, "重新授权", components.ButtonPrimary).Clicked() {
+				if components.Button(c, "重新授权", components.ButtonGhost).Clicked() {
 					s.reauthorize(v.Account.ID)
 				}
 			})
 		}
 		if s.pendingDelete == v.Account.ID {
 			gui.Column(c).Gap(6).Children(func() {
-				gui.Text(c, "删除将一并清除本地缓存与凭据，确认删除？").FontSize(12).TextColor(t.Danger)
+				gui.Text(c, "删除将一并清除本地缓存与凭据，确认删除？").FontSize(fontMeta).TextColor(t.Danger)
 				gui.Row(c).Gap(6).Children(func() {
-					if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
+					if components.Button(c, "确认删除", components.ButtonGhost).Clicked() {
 						_ = s.app.Mailbox.DeleteAccount(context.Background(), v.Account.ID)
 						s.pendingDelete = 0
 						s.manageSelected = 0
 						s.viewAccountID = 0
 						s.refresh()
 					}
-					if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
+					if components.Button(c, "取消", components.ButtonGhost).Clicked() {
 						s.pendingDelete = 0
 					}
 				})
 			})
 		} else {
-			gui.Box(c).FillWidth().Height(1).Background(t.Border)
-			gui.Text(c, "危险区").FontSize(11).Bold().TextColor(t.Danger)
-			if iconButton(c, iconTrash, "删除账号", components.ButtonOutline).Clicked() {
+			hairline(c)
+			gui.Text(c, "危险区").FontSize(fontMeta).Bold().TextColor(t.Danger)
+			if iconButton(c, iconTrash, "删除账号", components.ButtonGhost).Clicked() {
 				s.pendingDelete = v.Account.ID
 			}
 		}
@@ -1105,10 +1103,10 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 		selected = f.ID == s.selectedFold
 	}
 	key := fmt.Sprintf("folder-%d-%s", f.ID, f.Folder.Special)
-	row := gui.Row(c).Key(key).FillWidth().Padding(7, 10).Radius(8).Gap(9).
+	row := gui.Row(c).Key(key).FillWidth().Padding(6, 8).Radius(6).Gap(8).
 		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
 	if selected {
-		row.Background(t.Background.Mix(t.Accent, 0.12))
+		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
@@ -1124,11 +1122,9 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 				label.Bold()
 			}
 			if f.Unread > 0 {
-				gui.Box(c).Padding(1, 7).Radius(9).Background(t.Accent).Children(func() {
-					gui.Text(c, strconv.Itoa(f.Unread)).FontSize(10).Bold().TextColor(t.AccentText)
-				})
+				countBadge(c, f.Unread, false)
 			} else if f.Folder.Special == mail.SpecialDrafts && f.Total > 0 {
-				gui.Text(c, strconv.Itoa(f.Total)).FontSize(11).TextColor(t.TextMuted)
+				gui.Text(c, strconv.Itoa(f.Total)).FontSize(fontMeta).TextColor(t.TextMuted)
 			}
 		}
 	})
@@ -1164,8 +1160,8 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		if s.showPending {
 			title = "待同步"
 		}
-		gui.Row(c).FillWidth().Padding(14, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
-			gui.Text(c, title).FontSize(17).Bold().SingleLine()
+		gui.Row(c).FillWidth().Padding(12, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
+			gui.Text(c, title).FontSize(fontTitle).Bold().SingleLine()
 			count := len(s.messages)
 			if s.showOutbox {
 				count = len(s.outbox)
@@ -1178,14 +1174,14 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 				countLabel = fmt.Sprintf("已加载 %d / 共 %d 封", count, total)
 			}
 			gui.Text(c, countLabel).
-				FontSize(11).TextColor(t.TextMuted)
+				FontSize(fontMeta).TextColor(t.TextMuted)
 			gui.Spacer(c)
 			if !s.showOutbox && !s.showPending {
 				multiLabel := "多选"
 				if s.multiSelect {
 					multiLabel = "退出多选"
 				}
-				if components.Button(c, multiLabel, components.ButtonSecondary).Clicked() {
+				if components.Button(c, multiLabel, components.ButtonGhost).Clicked() {
 					s.multiSelect = !s.multiSelect
 					s.checked = map[int64]bool{}
 				}
@@ -1214,17 +1210,17 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 				if s.searchApplied != "" {
 					gui.Text(c, "没有匹配的邮件").Bold()
 					gui.Text(c, "本地全文搜索：主题/发件人/正文，离线可用。").
-						FontSize(12).TextColor(t.TextMuted)
+						FontSize(fontMeta).TextColor(t.TextMuted)
 				} else {
 					gui.Text(c, "这个文件夹是空的").Bold()
-					gui.Text(c, "点右上「同步」拉取最新邮件。").FontSize(12).TextColor(t.TextMuted)
+					gui.Text(c, "点右上「同步」拉取最新邮件。").FontSize(fontMeta).TextColor(t.TextMuted)
 				}
 			})
 			return
 		}
 		if unsynced := s.selectedUnsyncedOlder(); unsynced > 0 && s.searchApplied == "" {
 			gui.Text(c, fmt.Sprintf("还有 %d 封更早邮件未同步，后台回补中", unsynced)).
-				FontSize(11).TextColor(t.TextMuted).Padding(0, 16, 6, 16)
+				FontSize(fontMeta).TextColor(t.TextMuted).Padding(0, 16, 6, 16)
 		}
 		gui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			gui.Column(c).FillWidth().Children(func() {
@@ -1233,7 +1229,7 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 				}
 				if len(messages) >= s.pageLimit() {
 					gui.Row(c).FillWidth().Padding(10, 16).Children(func() {
-						if components.Button(c, "加载更多", components.ButtonSecondary).Clicked() {
+						if components.Button(c, "加载更多", components.ButtonGhost).Clicked() {
 							s.listLimit = s.pageLimit() + pageSize
 							s.refresh()
 						}
@@ -1275,15 +1271,21 @@ func (s *uiState) selectedUnsyncedOlder() int {
 func (s *uiState) searchFilters(c *gui.Context) {
 	gui.Row(c).FillWidth().Padding(0, 16, 8, 16).Gap(6).AlignItems(gui.Center).Children(func() {
 		attachLabel := "全部"
+		attachStyle := components.ButtonGhost
 		if s.filterAttach {
 			attachLabel = "有附件（已选）"
+			attachStyle = components.ButtonSecondary
 		}
-		if components.Button(c, attachLabel, components.ButtonSecondary).Clicked() {
+		if components.Button(c, attachLabel, attachStyle).Clicked() {
 			s.filterAttach = !s.filterAttach
 			s.refresh()
 		}
 		daysLabel := map[int]string{0: "全部日期", 1: "近 1 天", 7: "近 7 天", 30: "近 30 天"}[s.filterDays]
-		if components.Button(c, daysLabel, components.ButtonSecondary).Clicked() {
+		daysStyle := components.ButtonGhost
+		if s.filterDays != 0 {
+			daysStyle = components.ButtonSecondary
+		}
+		if components.Button(c, daysLabel, daysStyle).Clicked() {
 			switch s.filterDays {
 			case 0:
 				s.filterDays = 1
@@ -1300,17 +1302,17 @@ func (s *uiState) searchFilters(c *gui.Context) {
 		if s.viewAccountID != 0 {
 			scope = "当前账号"
 		}
-		gui.Text(c, scope).FontSize(11)
+		gui.Text(c, scope).FontSize(fontMeta)
 	})
 }
 
 func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 	t := c.Theme()
 	selected := m.ID == s.selectedMsg
-	row := gui.Row(c).Key(fmt.Sprintf("msg-%d", m.ID)).FillWidth().Padding(10, 14).
+	row := gui.Row(c).Key(fmt.Sprintf("msg-%d", m.ID)).FillWidth().Padding(8, 16).
 		Gap(8).Focusable().Cursor(gui.CursorPointer)
 	if selected {
-		row.Background(t.Background.Mix(t.Accent, 0.12))
+		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
@@ -1346,7 +1348,7 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 				} else {
 					name.TextColor(t.TextMuted)
 				}
-				gui.Text(c, fmtTime(m.Message.DateUnixMilli)).FontSize(11).
+				gui.Text(c, fmtTime(m.Message.DateUnixMilli)).FontSize(fontMeta).
 					TextColor(t.TextMuted).SingleLine()
 			})
 			subject := m.Message.Subject
@@ -1371,7 +1373,7 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 					snippet += "  [" + domain + "]"
 				}
 			}
-			gui.Text(c, snippet).FontSize(12).TextColor(t.TextMuted).SingleLine()
+			gui.Text(c, snippet).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 		})
 	})
 	if row.Clicked() {
@@ -1424,9 +1426,9 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 			return
 		}
 		m := s.detail
-		gui.Column(c).FillWidth().Padding(16, 24, 0, 24).Gap(10).Children(func() {
+		gui.Column(c).FillWidth().Padding(16, 16, 0, 16).Gap(8).Children(func() {
 			if narrow {
-				if iconButton(c, iconBack, "返回列表", components.ButtonSecondary).Clicked() {
+				if iconButton(c, iconBack, "返回列表", components.ButtonGhost).Clicked() {
 					s.detailOpen = false
 				}
 			}
@@ -1434,7 +1436,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 			if subject == "" {
 				subject = "（无主题）"
 			}
-			gui.Text(c, subject).FontSize(19).Bold()
+			gui.Text(c, subject).FontSize(fontTitle).Bold()
 			gui.Row(c).FillWidth().Gap(10).AlignItems(gui.Center).Wrap().Children(func() {
 				color := "#8a6d3b"
 				if v := s.accountView(m.AccountID); v != nil {
@@ -1446,7 +1448,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 				} else if m.Message.FromAddr != "" {
 					glyph = strings.ToUpper(m.Message.FromAddr[:1])
 				}
-				avatar(c, glyph, color, 32)
+				avatar(c, glyph, color, 28)
 				gui.Column(c).Grow(1).Gap(0).Children(func() {
 					from := m.Message.FromName
 					if from == "" {
@@ -1456,28 +1458,28 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 					gui.Text(c, fmt.Sprintf("%s · %s · 收至 %s",
 						m.Message.FromAddr,
 						time.UnixMilli(m.Message.DateUnixMilli).Format("2006-01-02 15:04"),
-						m.AccountEmail)).FontSize(12).TextColor(t.TextMuted).SingleLine()
+						m.AccountEmail)).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 				})
-				if iconButton(c, iconReply, "回复", components.ButtonSecondary).Clicked() {
+				if iconButton(c, iconReply, "回复", components.ButtonGhost).Clicked() {
 					s.openReply(m, false)
 				}
 			})
 			s.detailOps(c, m)
 			if m.Message.RemoteImages {
-				gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
-					Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).
+				gui.Row(c).FillWidth().Padding(8, 0).Gap(8).
+					Background(t.Background.Mix(t.Accent, 0.07)).AlignItems(gui.Center).
 					Children(func() {
 						label := "已拦截远程图片（防追踪像素）"
 						if m.Message.ImagesAllowed {
 							label = "已放行远程图片"
 						}
-						icon(c, iconShield, 15, t.Accent)
-						gui.Text(c, label).FontSize(12).Grow(1)
+						icon(c, iconShield, 16, t.TextMuted)
+						gui.Text(c, label).FontSize(fontMeta).Grow(1)
 						btn := "显示图片"
 						if m.Message.ImagesAllowed {
 							btn = "重新拦截"
 						}
-						if components.Button(c, btn, components.ButtonSecondary).Clicked() {
+						if components.Button(c, btn, components.ButtonGhost).Clicked() {
 							_ = s.app.Mailbox.SetImagesAllowed(context.Background(),
 								m.ID, !m.Message.ImagesAllowed)
 							s.applyImageRules(!m.Message.ImagesAllowed)
@@ -1489,22 +1491,22 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 		// Body: WebView fills the remaining height and scrolls
 		// itself; plain-text fallback scrolls natively.
 		if s.mailView != nil && !s.plainText {
-			gui.Column(c).Grow(1).FillWidth().Padding(10, 24).Children(func() {
+			gui.Column(c).Grow(1).FillWidth().Padding(8, 16).Children(func() {
 				s.bodyView(c, m)
 			})
 		} else {
 			gui.Scroll(c).Grow(1).FillWidth().Children(func() {
-				gui.Column(c).FillWidth().Padding(10, 24).Children(func() {
+				gui.Column(c).FillWidth().Padding(8, 16).Children(func() {
 					s.bodyView(c, m)
 				})
 			})
 		}
 		if len(m.Message.Links) > 0 || len(m.Attachments) > 0 {
 			gui.Scroll(c).FillWidth().MaxHeight(230).Children(func() {
-				gui.Column(c).FillWidth().Padding(4, 24, 16, 24).Gap(8).Children(func() {
+				gui.Column(c).FillWidth().Padding(4, 16, 16, 16).Gap(8).Children(func() {
 					if len(m.Message.Links) > 0 {
 						gui.Column(c).FillWidth().Gap(4).Children(func() {
-							gui.Text(c, "链接（真实域名）").FontSize(12).Bold()
+							gui.Text(c, "链接（真实域名）").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 							for _, link := range m.Message.Links {
 								label := link.Domain
 								if link.Text != "" && link.Text != link.URL {
@@ -1512,14 +1514,14 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 								}
 								gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
 									icon(c, iconLink, 13, t.TextMuted)
-									gui.Text(c, label).FontSize(12).TextColor(t.TextMuted).Grow(1)
+									gui.Text(c, label).FontSize(fontMeta).TextColor(t.TextMuted).Grow(1)
 								})
 							}
 						})
 					}
 					if len(m.Attachments) > 0 {
 						gui.Column(c).FillWidth().Gap(8).Children(func() {
-							gui.Text(c, "附件").FontSize(12).Bold()
+							gui.Text(c, "附件").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 							for _, att := range m.Attachments {
 								s.attachmentCard(c, att)
 							}
@@ -1535,25 +1537,26 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 // image preview once downloaded.
 func (s *uiState) attachmentCard(c *gui.Context, att mailbox.Attachment) {
 	t := c.Theme()
-	gui.Column(c).Key(fmt.Sprintf("att-%d", att.ID)).FillWidth().Padding(9, 12).
-		Radius(10).Gap(6).Background(t.Background).Border(1, t.Border).Children(func() {
+	gui.Column(c).Key(fmt.Sprintf("att-%d", att.ID)).FillWidth().Padding(8, 0).
+		Gap(6).Children(func() {
+		hairline(c)
 		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
-			icon(c, iconFile, 18, t.TextMuted)
+			icon(c, iconFile, 16, t.TextMuted)
 			gui.Column(c).Grow(1).Gap(0).Children(func() {
 				name := att.Meta.Filename
 				if name == "" {
 					name = "（未命名附件）"
 				}
-				gui.Text(c, name).FontSize(12).Bold().SingleLine()
+				gui.Text(c, name).FontSize(fontBody).SingleLine()
 				gui.Text(c, fmt.Sprintf("%s · %s", fmtSize(att.Meta.Size), att.Meta.MimeType)).
-					FontSize(11).TextColor(t.TextMuted).SingleLine()
+					FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 			})
 			if !att.Downloaded() {
-				if components.Button(c, "下载", components.ButtonSecondary).Clicked() {
+				if components.Button(c, "下载", components.ButtonGhost).Clicked() {
 					s.downloadAttachment(att.ID)
 				}
 			} else {
-				if components.Button(c, "保存副本", components.ButtonSecondary).Clicked() {
+				if components.Button(c, "保存副本", components.ButtonGhost).Clicked() {
 					s.saveAttachment(att)
 				}
 			}
@@ -1766,15 +1769,14 @@ func (s *uiState) saveAccount() {
 func (s *uiState) accountForm(c *gui.Context) {
 	t := c.Theme()
 	_, hint := s.preset()
-	gui.Column(c).FillWidth().Padding(14).Radius(8).Gap(10).
-		Background(t.Surface).Children(func() {
+	gui.Column(c).FillWidth().Padding(16).Gap(12).Children(func() {
 		gui.Row(c).FillWidth().AlignItems(gui.Center).Children(func() {
 			formTitle := "添加账号"
 			if s.editingID != 0 {
 				formTitle = "编辑账号"
 			}
-			gui.Text(c, formTitle).FontSize(15).Bold().Grow(1)
-			if components.Button(c, "收起", components.ButtonSecondary).Clicked() {
+			gui.Text(c, formTitle).FontSize(fontBody).Bold().Grow(1)
+			if components.Button(c, "收起", components.ButtonGhost).Clicked() {
 				s.showForm = false
 				s.editingID = 0
 				s.showSecret = false
@@ -1816,7 +1818,7 @@ func (s *uiState) accountForm(c *gui.Context) {
 				if s.showSecret {
 					label = "隐藏"
 				}
-				if components.Button(c, label, components.ButtonSecondary).Clicked() {
+				if components.Button(c, label, components.ButtonGhost).Clicked() {
 					s.showSecret = !s.showSecret
 				}
 			})
@@ -1873,17 +1875,17 @@ func (s *uiState) accountForm(c *gui.Context) {
 				})
 			} else {
 				gui.Text(c, "该服务商为公共客户端 OAuth，无需 client_secret。").
-					FontSize(12).TextColor(t.TextMuted)
+					FontSize(fontMeta).TextColor(t.TextMuted)
 			}
 			oauthLabel := "OAuth 登录并保存"
 			if s.busy {
 				oauthLabel = "等待浏览器授权…"
 			}
-			if components.Button(c, oauthLabel, components.ButtonPrimary).Clicked() {
+			if components.Button(c, oauthLabel, components.ButtonGhost).Clicked() {
 				s.saveOAuthAccount()
 			}
 			gui.Text(c, "点后打开系统浏览器授权，完成后自动测试并保存；refresh token 加密存本机。").
-				FontSize(12).TextColor(t.TextMuted)
+				FontSize(fontMeta).TextColor(t.TextMuted)
 		}
 		if s.formErr != "" {
 			gui.Text(c, s.formErr).TextColor(t.Danger)
@@ -1893,13 +1895,13 @@ func (s *uiState) accountForm(c *gui.Context) {
 		}
 		if len(s.formFolders) > 0 {
 			gui.Column(c).Gap(2).Children(func() {
-				gui.Text(c, "文件夹").Bold().FontSize(13)
+				gui.Text(c, "文件夹").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 				for _, folder := range s.formFolders {
 					label := folder.Name
 					if folder.Special != "" {
 						label += "（" + string(folder.Special) + "）"
 					}
-					gui.Text(c, label).FontSize(12).TextColor(t.TextMuted).SingleLine()
+					gui.Text(c, label).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 				}
 			})
 		}
@@ -1910,15 +1912,15 @@ func (s *uiState) accountForm(c *gui.Context) {
 			if s.busy {
 				testLabel, saveLabel = "测试中…", "保存中…"
 			}
-			if components.Button(c, testLabel, components.ButtonSecondary).Clicked() {
+			if components.Button(c, testLabel, components.ButtonGhost).Clicked() {
 				s.testConnection()
 			}
-			if components.Button(c, saveLabel, components.ButtonPrimary).Clicked() {
+			if components.Button(c, saveLabel, components.ButtonGhost).Clicked() {
 				s.saveAccount()
 			}
 		})
 		gui.Text(c, "凭据加密保存在本机，界面只显示掩码。备份请拷贝整个数据目录（含 .secret.key）。").
-			FontSize(12).TextColor(t.TextMuted)
+			FontSize(fontMeta).TextColor(t.TextMuted)
 	})
 }
 
@@ -1932,10 +1934,10 @@ func securityPicker(c *gui.Context, value *mail.Security) {
 		}{{"TLS（隐式）", mail.SecurityTLS}, {"STARTTLS", mail.SecurityStartTLS}} {
 			option := option
 			label := option.label
-			style := components.ButtonSecondary
+			style := components.ButtonGhost
 			if *value == option.mode {
 				label = label + "（已选）"
-				style = components.ButtonPrimary
+				style = components.ButtonSecondary
 			}
 			if components.Button(c, label, style).Clicked() {
 				*value = option.mode
@@ -1945,8 +1947,9 @@ func securityPicker(c *gui.Context, value *mail.Security) {
 }
 
 func field(c *gui.Context, label string, build func()) {
+	t := c.Theme()
 	gui.Column(c).Gap(4).Children(func() {
-		gui.Text(c, label).FontSize(13).Bold()
+		gui.Text(c, label).FontSize(fontMeta).TextColor(t.TextMuted)
 		build()
 	})
 }
