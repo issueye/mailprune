@@ -136,6 +136,14 @@ type IMAP struct {
 	// requireID makes SELECT fail with "Unsafe Login" until the
 	// session sends an ID command (NetEase-style).
 	requireID bool
+	// greetingDelay delays the greeting and silently discards
+	// whatever the client sends meanwhile (QQ-style: commands
+	// raced ahead of the greeting vanish without a response).
+	greetingDelay time.Duration
+	// dropAfterLoginNo closes the connection right after a LOGIN
+	// NO, as some servers do; the client must still surface the
+	// NO text rather than a bare EOF.
+	dropAfterLoginNo bool
 	// failSelect names folders whose SELECT fails (per-folder
 	// sync failure injection).
 	failSelect map[string]bool
@@ -345,6 +353,21 @@ func (f *IMAP) serve(conn net.Conn) {
 	tlsDone := !f.startTLS
 	authed := false
 	idSeen := false
+	f.mu.Lock()
+	greetingDelay := f.greetingDelay
+	f.mu.Unlock()
+	if greetingDelay > 0 {
+		// Discard whatever arrives before the greeting, like QQ:
+		// a raced LOGIN is never answered.
+		_ = conn.SetReadDeadline(time.Now().Add(greetingDelay))
+		buf := make([]byte, 4096)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				break
+			}
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+	}
 	send("* OK [CAPABILITY %s] fake ready", f.caps(tlsDone))
 	selected := ""
 	for {
@@ -441,6 +464,12 @@ func (f *IMAP) serve(conn net.Conn) {
 				send("%s OK login done", tag)
 			} else {
 				send("%s NO [AUTHENTICATIONFAILED] bad credentials", tag)
+				f.mu.Lock()
+				drop := f.dropAfterLoginNo
+				f.mu.Unlock()
+				if drop {
+					return
+				}
 			}
 		case "ID":
 			idSeen = true
@@ -639,6 +668,21 @@ func (f *IMAP) AddGmailLabels() {
 
 // SetRequireID toggles the NetEase-style ID requirement.
 func (f *IMAP) SetRequireID(v bool) { f.mu.Lock(); f.requireID = v; f.mu.Unlock() }
+
+// SetGreetingDelay makes the greeting arrive late and silently
+// discards client bytes sent before it (QQ-style race).
+func (f *IMAP) SetGreetingDelay(d time.Duration) {
+	f.mu.Lock()
+	f.greetingDelay = d
+	f.mu.Unlock()
+}
+
+// SetDropAfterLoginNo closes the connection after a LOGIN NO.
+func (f *IMAP) SetDropAfterLoginNo(v bool) {
+	f.mu.Lock()
+	f.dropAfterLoginNo = v
+	f.mu.Unlock()
+}
 
 // SetFailSelect toggles SELECT failure for one folder.
 func (f *IMAP) SetFailSelect(folder string, v bool) {

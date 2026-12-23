@@ -86,9 +86,31 @@ func IsAuthError(err error) bool {
 // refusal some servers give when no ID command preceded SELECT.
 func annotateSelectError(folder string, err error) error {
 	if err != nil && strings.Contains(err.Error(), "Unsafe Login") {
-		return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w（该服务器要求客户端先发送 ID 握手；163/126 预设会自动发送，手动配置请确认服务器地址）", folder, err)
+		return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w（该服务器要求客户端先发送 ID 握手；QQ/163/126 预设会自动发送，手动配置请确认服务器地址）", folder, err)
 	}
 	return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder, err)
+}
+
+// loginError classifies an IMAP authentication failure. A tagged
+// NO/BAD from the server is a real rejection: keep its original
+// text and add an actionable hint. Anything else (EOF, reset,
+// timeout — the server dropped the session without answering) is
+// a connection failure, not proof the credential is wrong, and
+// must not be reported as an auth rejection.
+func loginError(settings mail.Settings, err error) error {
+	var imapErr *imap.Error
+	if errors.As(err, &imapErr) {
+		hint := "请确认邮箱地址与密码/授权码无误"
+		switch settings.ProviderKind {
+		case "qq", "163", "126":
+			hint = "请确认填的是授权码而非登录密码、已在邮箱网页端开启 IMAP 服务；授权码可能已过期，请重新生成后再试"
+		}
+		if settings.AuthKind == mail.AuthOAuth2 {
+			hint = "OAuth 授权可能已失效，请重新授权"
+		}
+		return fmt.Errorf("IMAP 登录失败（%w）: %v（%s）", ErrAuthFailed, err, hint)
+	}
+	return fmt.Errorf("IMAP 登录连接中断（%w）: %v（服务器未返回拒绝原因；请检查网络后重试，若持续出现请确认已开启 IMAP 服务且授权码未过期）", ErrConnection, err)
 }
 
 func (g *Generic) timeout() time.Duration {
@@ -230,6 +252,16 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	} else {
 		client = imapclient.New(s.conn, opts)
 	}
+	// IMAP is server-speaks-first: New only starts the read loop.
+	// Some servers (QQ) silently discard commands that arrive
+	// before their greeting — a LOGIN sent immediately vanishes
+	// and the session later dies with EOF/timeout, looking like
+	// an auth failure. Wait for the greeting before authenticating.
+	if err := client.WaitGreeting(); err != nil {
+		_ = client.Close()
+		s.close()
+		return nil, nil, fmt.Errorf("IMAP 连接失败（%w）: 服务器问候未完成: %v", ErrConnection, err)
+	}
 	if settings.AuthKind == mail.AuthOAuth2 {
 		// secret carries the access token on the OAuth path.
 		err = client.Authenticate(&xoauth2Client{email: settings.Email, token: secret})
@@ -239,13 +271,13 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	if err != nil {
 		_ = client.Close()
 		s.close()
-		return nil, nil, fmt.Errorf("IMAP 登录失败（%w）: %v", ErrAuthFailed, err)
+		return nil, nil, loginError(settings, err)
 	}
 	if needsIDHandshake(settings) {
 		if settings.IMAPSecurity == mail.SecurityStartTLS {
 			_ = client.Close()
 			s.close()
-			return nil, nil, fmt.Errorf("该服务器（163/126 等）要求 ID 握手，当前实现需配合隐式 TLS（993 端口）；请改用 TLS 安全模式")
+			return nil, nil, fmt.Errorf("该服务器（QQ/163/126 等）要求 ID 握手，当前实现需配合隐式 TLS（993 端口）；请改用 TLS 安全模式")
 		}
 		if _, err := client.ID(&imap.IDData{Name: "MailPrune", Version: "1.0"}).Wait(); err != nil {
 			_ = client.Close()

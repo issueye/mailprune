@@ -10,7 +10,7 @@ import (
 	"github.com/learningdog1/mailprune/internal/mail"
 )
 
-// Some servers (NetEase 163/126 family) refuse mailbox access with
+// Some servers (NetEase 163/126 family, QQ) refuse mailbox access with
 // "Unsafe Login" until the client sends an RFC 2971 ID command
 // identifying itself. go-imap v2 beta cannot parse the list-form
 // "* ID (...)" response those servers send (its decoder expects an
@@ -26,12 +26,13 @@ import (
 // preset kind, or a manual configuration pointing at those hosts.
 func needsIDHandshake(settings mail.Settings) bool {
 	switch settings.ProviderKind {
-	case "163", "126":
+	case "163", "126", "qq":
 		return true
 	}
 	host := strings.ToLower(strings.TrimSpace(settings.IMAPHost))
 	for _, suffix := range []string{
 		"163.com", "126.com", "yeah.net", "188.com", "netease.com",
+		"qq.com", "foxmail.com",
 	} {
 		if host == suffix || strings.HasSuffix(host, "."+suffix) {
 			return true
