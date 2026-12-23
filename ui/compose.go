@@ -402,6 +402,7 @@ func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 	})
 	if row.Clicked() {
 		s.showOutbox = true
+		s.showPending = false
 		s.pendingDelete = 0
 		s.refresh()
 	}

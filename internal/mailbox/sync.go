@@ -114,6 +114,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	if err != nil {
 		return err
 	}
+	// Replay queued local operations first, so the sync below
+	// reconciles against a server that already has them. Failure
+	// (offline) leaves ops queued; the sync will report honestly.
+	_ = s.ProcessPendingOps(ctx, accountID)
 	prev := s.statusOf(accountID)
 	s.setStatus(accountID, SyncStatus{State: SyncRunning, LastSyncAt: prev.LastSyncAt})
 	cursors, err := s.store.FolderCursors(accountID)

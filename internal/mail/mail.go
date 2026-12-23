@@ -190,3 +190,57 @@ type Outgoing struct {
 	// MessageID is generated at build time when empty.
 	MessageID string
 }
+
+// OpKind is one local mailbox operation queued for replay (P4).
+// Delete and Archive are moves to the trash/archive special folder,
+// resolved by name at enqueue or by special use at replay; Purge is
+// the permanent expunge used inside the trash.
+type OpKind string
+
+const (
+	OpMarkSeen   OpKind = "mark_seen"
+	OpMarkUnseen OpKind = "mark_unseen"
+	OpFlag       OpKind = "flag"
+	OpUnflag     OpKind = "unflag"
+	OpMove       OpKind = "move"
+	OpDelete     OpKind = "delete"
+	OpArchive    OpKind = "archive"
+	OpPurge      OpKind = "purge"
+)
+
+// IsFlag reports whether the op only changes flags in place.
+func (k OpKind) IsFlag() bool {
+	switch k {
+	case OpMarkSeen, OpMarkUnseen, OpFlag, OpUnflag:
+		return true
+	}
+	return false
+}
+
+// RemoteOp is one queued operation in protocol-neutral terms. Folder
+// and UID identify the message on the server; UIDValidity guards
+// against the folder having been recreated since enqueue.
+type RemoteOp struct {
+	Kind          OpKind
+	Folder        string
+	UID           uint32
+	UIDValidity   uint32
+	TargetFolder  string
+	TargetSpecial SpecialUse
+}
+
+// OpStatus is one replay outcome. Conflict is terminal until a human
+// retries or dismisses it; Failed is transient and backs off.
+type OpStatus string
+
+const (
+	OpApplied  OpStatus = "applied"
+	OpConflict OpStatus = "conflict"
+	OpFailed   OpStatus = "failed"
+)
+
+// OpOutcome is the per-operation replay result, in request order.
+type OpOutcome struct {
+	Status OpStatus
+	Err    string
+}

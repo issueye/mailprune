@@ -103,9 +103,12 @@ func (f *Folder) uidNext() uint32 {
 }
 
 type IMAP struct {
-	addr     string
-	User     string
-	Pass     string
+	addr string
+	User string
+	Pass string
+	// NoMove drops the MOVE capability so clients exercise the
+	// COPY + STORE + EXPUNGE fallback.
+	NoMove   bool
 	tlsCfg   *tls.Config
 	startTLS bool
 
@@ -128,6 +131,7 @@ func NewIMAP(t *testing.T, startTLS bool) (*IMAP, *tls.Config) {
 	f.addFolder("Sent", 1002)
 	f.addFolder("Drafts", 1003)
 	f.addFolder("Trash", 1004)
+	f.addFolder("Archive", 1005)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +203,7 @@ func (f *IMAP) HostPort() (string, int) {
 
 var specialAttrs = map[string]string{
 	"Sent": `\Sent`, "Drafts": `\Drafts`, "Trash": `\Trash`, "Junk": `\Junk`,
+	"Archive": `\Archive`,
 }
 
 func (f *IMAP) serve(conn net.Conn) {
@@ -209,7 +214,11 @@ func (f *IMAP) serve(conn net.Conn) {
 		_, _ = fmt.Fprintf(w, format+"\r\n", args...)
 		_ = w.Flush()
 	}
-	send("* OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS ID] fake ready")
+	caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID"
+	if f.NoMove {
+		caps = "IMAP4rev1 IDLE UIDPLUS ID"
+	}
+	send("* OK [CAPABILITY %s] fake ready", caps)
 	selected := ""
 	for {
 		line, err := r.ReadString('\n')
@@ -228,7 +237,10 @@ func (f *IMAP) serve(conn net.Conn) {
 		}
 		switch verb {
 		case "CAPABILITY":
-			caps := "IMAP4rev1 IDLE UIDPLUS ID"
+			caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID"
+			if f.NoMove {
+				caps = "IMAP4rev1 IDLE UIDPLUS ID"
+			}
 			if f.startTLS {
 				caps += " STARTTLS LOGINDISABLED"
 			}
@@ -304,6 +316,10 @@ func (f *IMAP) serve(conn net.Conn) {
 			case "EXPUNGE":
 				want := parseUIDSet(strings.TrimSpace(sub[1]))
 				f.serveExpunge(send, tag, selected, want)
+			case "MOVE":
+				f.serveMoveCopy(send, tag, selected, sub[1], true)
+			case "COPY":
+				f.serveMoveCopy(send, tag, selected, sub[1], false)
 			default:
 				send("%s BAD unknown uid command", tag)
 			}
@@ -316,6 +332,10 @@ func (f *IMAP) serve(conn net.Conn) {
 			f.serveStore(send, tag, selected, rest)
 		case "EXPUNGE":
 			f.serveExpunge(send, tag, selected, nil)
+		case "MOVE":
+			f.serveMoveCopy(send, tag, selected, rest, true)
+		case "COPY":
+			f.serveMoveCopy(send, tag, selected, rest, false)
 		case "IDLE":
 			send("+ idling")
 			done := make(chan string, 1)
@@ -348,6 +368,93 @@ func (f *IMAP) serve(conn net.Conn) {
 		default:
 			send("%s BAD unknown command", tag)
 		}
+	}
+}
+
+// AddFolder creates an extra folder (custom move targets in tests).
+func (f *IMAP) AddFolder(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.folders[name] == nil {
+		f.addFolder(name, uint32(2000+len(f.order)))
+	}
+}
+
+// RemoveFolder deletes a folder server-side (conflict injection).
+func (f *IMAP) RemoveFolder(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.folders, name)
+	kept := f.order[:0]
+	for _, n := range f.order {
+		if n != name {
+			kept = append(kept, n)
+		}
+	}
+	f.order = kept
+}
+
+// SetUIDValidity simulates a folder recreation (conflict injection).
+func (f *IMAP) SetUIDValidity(folder string, validity uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fld := f.folders[folder]; fld != nil {
+		fld.uidValidity = validity
+	}
+}
+
+// serveMoveCopy handles [UID] MOVE|COPY <set> <folder>.
+func (f *IMAP) serveMoveCopy(send func(string, ...any), tag, folder, rest string, move bool) {
+	fields := splitQuoted(rest)
+	if len(fields) < 2 {
+		send("%s BAD move/copy syntax", tag)
+		return
+	}
+	want := parseUIDSet(fields[0])
+	dest := fields[1]
+	f.mu.Lock()
+	src, dst := f.folders[folder], f.folders[dest]
+	if src == nil || dst == nil {
+		f.mu.Unlock()
+		send("%s NO [TRYCREATE] no such mailbox", tag)
+		return
+	}
+	var srcUIDs, dstUIDs []string
+	var expunged []int
+	kept := src.msgs[:0]
+	for i, m := range src.msgs {
+		if want != nil && !want[m.UID] {
+			kept = append(kept, m)
+			continue
+		}
+		newUID := dst.uidNext()
+		dst.msgs = append(dst.msgs, Msg{UID: newUID, Flags: append([]string(nil), m.Flags...),
+			Raw: m.Raw, Date: m.Date})
+		srcUIDs = append(srcUIDs, strconv.Itoa(int(m.UID)))
+		dstUIDs = append(dstUIDs, strconv.Itoa(int(newUID)))
+		if move {
+			expunged = append(expunged, i+1)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	src.msgs = kept
+	validity := dst.uidValidity
+	f.mu.Unlock()
+	if move {
+		for _, seq := range expunged {
+			send("* %d EXPUNGE", seq)
+		}
+	}
+	verb := "copy"
+	if move {
+		verb = "move"
+	}
+	if len(srcUIDs) > 0 {
+		send("%s OK [COPYUID %d %s %s] %s done", tag, validity,
+			strings.Join(srcUIDs, ","), strings.Join(dstUIDs, ","), verb)
+	} else {
+		send("%s OK %s done", tag, verb)
 	}
 }
 

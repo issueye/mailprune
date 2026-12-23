@@ -29,8 +29,12 @@ type Service struct {
 	// Sender overrides the write adapter; nil derives it from the
 	// syncer when it implements provider.Sender (the generic does).
 	Sender provider.Sender
+	// Operator overrides the write-back adapter; nil derives it from
+	// the syncer when it implements provider.Operator.
+	Operator provider.Operator
 
 	mu           sync.Mutex
+	opsMu        sync.Mutex // serializes pending-op replay (kick vs worker)
 	statuses     map[int64]SyncStatus
 	engineCtx    context.Context
 	engineCancel context.CancelFunc

@@ -53,6 +53,15 @@ type uiState struct {
 
 	pendingDelete int64
 
+	// Offline write-back (P4).
+	showPending      bool
+	pendingOps       []store.PendingOp
+	multiSelect      bool
+	checked          map[int64]bool
+	confirmMsgDelete int64
+	moveTargets      []store.Folder
+	moveTargetsFor   int64
+
 	// Compose panel + drafts/outbox (P3).
 	composeOpen    bool
 	cDraftID       int64
@@ -171,6 +180,9 @@ func (s *uiState) refresh() {
 	if outbox, err := s.app.Mailbox.Outbox(ctx, s.viewAccountID); err == nil {
 		s.outbox = outbox
 	}
+	if ops, err := s.app.Mailbox.PendingOps(ctx, s.viewAccountID); err == nil {
+		s.pendingOps = ops
+	}
 	// A local draft APPENDed to Drafts syncs back as a message; hide
 	// that copy so the draft appears once (as the editable local row).
 	if len(s.drafts) > 0 {
@@ -208,6 +220,23 @@ func (s *uiState) refresh() {
 			s.detail = &fresh
 		}
 	}
+	if s.checked != nil {
+		alive := map[int64]bool{}
+		for _, m := range s.messages {
+			alive[m.ID] = true
+		}
+		for id := range s.checked {
+			if !alive[id] {
+				delete(s.checked, id)
+			}
+		}
+	}
+	if s.detail != nil && s.moveTargetsFor != s.detail.AccountID {
+		if folders, err := s.app.Mailbox.Folders(ctx, s.detail.AccountID); err == nil {
+			s.moveTargets = folders
+			s.moveTargetsFor = s.detail.AccountID
+		}
+	}
 }
 
 func (s *uiState) accountView(id int64) *mailbox.AccountView {
@@ -230,6 +259,9 @@ func (s *uiState) totalUnread() int {
 func (s *uiState) selectView(accountID int64) {
 	s.viewAccountID = accountID
 	s.switcherOpen = false
+	s.checked = map[int64]bool{}
+	s.multiSelect = false
+	s.showPending = false
 	s.selectedSpec = mail.SpecialInbox
 	s.selectedFold = 0
 	s.selectedMsg = 0
@@ -239,6 +271,7 @@ func (s *uiState) selectView(accountID int64) {
 }
 
 func (s *uiState) selectFolder(f store.Folder) {
+	s.checked = map[int64]bool{}
 	s.selectedSpec = f.Folder.Special
 	s.selectedFold = f.ID
 	s.selectedMsg = 0
@@ -515,6 +548,7 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 			s.folderRow(c, f, narrow)
 		}
 		s.outboxRow(c, narrow)
+		s.pendingRow(c, narrow)
 		gui.Spacer(c)
 		if !narrow {
 			gui.Column(c).Gap(2).Padding(8).Children(func() {
@@ -710,6 +744,7 @@ func (s *uiState) folderRow(c *gui.Context, f store.Folder, narrow bool) {
 	if row.Clicked() {
 		s.pendingDelete = 0
 		s.showOutbox = false
+		s.showPending = false
 		s.selectFolder(f)
 	}
 }
@@ -739,15 +774,35 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		if s.showOutbox {
 			title = "发件箱"
 		}
+		if s.showPending {
+			title = "待同步"
+		}
 		gui.Row(c).FillWidth().Padding(14, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
 			gui.Text(c, title).FontSize(17).Bold().SingleLine()
 			count := len(s.messages)
 			if s.showOutbox {
 				count = len(s.outbox)
 			}
+			if s.showPending {
+				count = len(s.pendingOps)
+			}
 			gui.Text(c, fmt.Sprintf("%d 封", count)).
 				FontSize(11).TextColor(t.TextMuted)
+			gui.Spacer(c)
+			if !s.showOutbox && !s.showPending && s.pendingDelete == 0 {
+				multiLabel := "多选"
+				if s.multiSelect {
+					multiLabel = "退出多选"
+				}
+				if components.Button(c, multiLabel, components.ButtonSecondary).Clicked() {
+					s.multiSelect = !s.multiSelect
+					s.checked = map[int64]bool{}
+				}
+			}
 		})
+		if s.multiSelect && !s.showOutbox && !s.showPending {
+			s.bulkBar(c)
+		}
 		if s.searchApplied != "" {
 			s.searchFilters(c)
 		}
@@ -757,6 +812,10 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		}
 		if s.showOutbox {
 			s.outboxPane(c)
+			return
+		}
+		if s.showPending {
+			s.pendingPane(c)
 			return
 		}
 		if s.isDraftsView() && len(s.drafts) > 0 {
@@ -831,6 +890,13 @@ func (s *uiState) messageRow(c *gui.Context, m store.Message) {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
+		if s.multiSelect {
+			box := "☐"
+			if s.checked[m.ID] {
+				box = "☑"
+			}
+			gui.Text(c, box).FontSize(15)
+		}
 		// Account color bar in the unified view; slot kept otherwise so
 		// rows do not shift between views.
 		bar := gui.Box(c).Width(3).FillHeight().Radius(2)
@@ -861,6 +927,9 @@ func (s *uiState) messageRow(c *gui.Context, m store.Message) {
 			if subject == "" {
 				subject = "（无主题）"
 			}
+			if m.Message.Flagged {
+				subject = "★ " + subject
+			}
 			if m.Message.HasAttachments {
 				subject += " 📎"
 			}
@@ -878,8 +947,15 @@ func (s *uiState) messageRow(c *gui.Context, m store.Message) {
 		})
 	})
 	if row.Clicked() {
-		s.selectMessage(m.ID)
-		s.detailOpen = true
+		if s.multiSelect {
+			if s.checked == nil {
+				s.checked = map[int64]bool{}
+			}
+			s.checked[m.ID] = !s.checked[m.ID]
+		} else {
+			s.selectMessage(m.ID)
+			s.detailOpen = true
+		}
 	}
 }
 
@@ -976,6 +1052,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 						s.openForward(m)
 					}
 				})
+				s.detailOps(c, m)
 				if m.Message.RemoteImages {
 					gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
 						Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).

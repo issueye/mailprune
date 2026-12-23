@@ -204,6 +204,31 @@ var migrations = []string{
 		updated_at INTEGER NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state, next_retry_at)`,
+	// v5: offline write-back queue (P4). Local ops apply optimistically
+	// and replay in order; conflict is terminal until a human retries
+	// or dismisses it. Subject/from snapshots keep the pending list
+	// readable after the local message row is gone (move/delete).
+	`CREATE TABLE IF NOT EXISTS pending_ops (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		message_id INTEGER NOT NULL DEFAULT 0,
+		op TEXT NOT NULL,
+		folder_id INTEGER NOT NULL DEFAULT 0,
+		folder_name TEXT NOT NULL DEFAULT '',
+		uid INTEGER NOT NULL DEFAULT 0,
+		uid_validity INTEGER NOT NULL DEFAULT 0,
+		target_folder TEXT NOT NULL DEFAULT '',
+		target_special TEXT NOT NULL DEFAULT '',
+		subject TEXT NOT NULL DEFAULT '',
+		from_addr TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'pending',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
+		next_retry_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_pending_ops_account ON pending_ops(account_id, state, id)`,
 }
 
 // SchemaVersion returns the database user_version after migration.

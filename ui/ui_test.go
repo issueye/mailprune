@@ -366,3 +366,138 @@ func TestComposeSendAndReply(t *testing.T) {
 		t.Fatalf("outbox empty state missing; texts: %v", tt.Texts())
 	}
 }
+
+// TestOfflineOpsUI drives P4 UI: detail mark-seen/star/delete queue
+// pending ops, the pending pane shows them honestly, and multi-select
+// bulk archive removes rows optimistically.
+func TestOfflineOpsUI(t *testing.T) {
+	a, err := app.New(app.Options{DataDir: t.TempDir(), Tester: fakeTester{}, Syncer: fakeSyncer{}})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(a.Close)
+	account, err := a.Store.CreateAccount(mail.Settings{
+		Email: "user@example.com", IMAPHost: "imap.example.com", IMAPPort: 993,
+		IMAPSecurity: mail.SecurityTLS, SMTPHost: "smtp.example.com", SMTPPort: 465,
+		SMTPSecurity: mail.SecurityTLS, AuthKind: mail.AuthPassword,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []mail.Folder{
+		{Name: "Trash", Delimiter: '/', Special: mail.SpecialTrash, Selectable: true},
+		{Name: "Archive", Delimiter: '/', Special: mail.SpecialArchive, Selectable: true},
+	} {
+		if _, err := a.Store.UpsertFolder(account.ID, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folder, err := a.Store.UpsertFolder(account.ID, mail.Folder{
+		Name: "INBOX", Delimiter: '/', Special: mail.SpecialInbox, Selectable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var present []mail.FlagState
+	var msgs []mail.Message
+	for i, subject := range []string{"第一封", "第二封", "第三封"} {
+		uid := uint32(i + 1)
+		present = append(present, mail.FlagState{UID: uid})
+		msgs = append(msgs, mail.Message{
+			UID: uid, Subject: subject, FromName: "Alice",
+			FromAddr: "alice@example.com", DateUnixMilli: time.Now().UnixMilli(),
+			Snippet: "正文" + subject, BodyText: "正文" + subject, BodyFetched: true,
+		})
+	}
+	if err := a.Store.ApplyFolderSync(account.ID, folder.ID, mail.FolderSync{
+		Folder: folder.Folder, UIDValidity: 1, UIDNext: 4,
+		Present: present, New: msgs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state := newUIState(a)
+	tt := gui.NewTester(state.view, 1240, 820)
+	tt.Frame()
+	if err := tt.Click("第一封"); err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("标为已读"); err != nil {
+		t.Fatalf("mark seen: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if err := tt.Click("☆ 星标"); err != nil {
+		t.Fatalf("star: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("★ 第一封") {
+		t.Fatalf("star not shown in list; texts: %v", tt.Texts())
+	}
+	if pending, conflict := a.Mailbox.PendingOpCounts(); pending != 2 || conflict != 0 {
+		t.Fatalf("pending=%d conflict=%d, want 2/0", pending, conflict)
+	}
+
+	// Pending pane shows both queued ops with honest state.
+	if err := tt.Click("待同步"); err != nil {
+		t.Fatalf("open pending: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	joined := strings.Join(tt.Texts(), " ")
+	if !strings.Contains(joined, "标为已读 · 第一封") ||
+		!strings.Contains(joined, "星标 · 第一封") {
+		t.Fatalf("pending pane missing ops; texts: %v", tt.Texts())
+	}
+	state.selectView(0)
+	tt.Frame()
+
+	// Multi-select bulk archive removes both rows optimistically.
+	if err := tt.Click("多选"); err != nil {
+		t.Fatalf("multi: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("第二封"); err != nil {
+		t.Fatalf("check 2: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("第三封"); err != nil {
+		t.Fatalf("check 3: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("已选 2 封") {
+		t.Fatalf("bulk count missing; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("归档所选"); err != nil {
+		t.Fatalf("bulk archive: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if tt.HasText("第二封") || tt.HasText("第三封") {
+		t.Fatalf("archived rows still listed; texts: %v", tt.Texts())
+	}
+	if pending, _ := a.Mailbox.PendingOpCounts(); pending != 4 {
+		t.Fatalf("pending = %d, want 4", pending)
+	}
+
+	// Detail delete is two-step and queues a trash move.
+	if err := tt.Click("退出多选"); err != nil {
+		t.Fatalf("exit multi: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("第一封"); err != nil {
+		t.Fatalf("reselect: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("🗑 删除"); err != nil {
+		t.Fatalf("delete: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatalf("confirm delete: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if tt.HasText("★ 第一封") {
+		t.Fatalf("deleted row still listed; texts: %v", tt.Texts())
+	}
+	if pending, _ := a.Mailbox.PendingOpCounts(); pending != 5 {
+		t.Fatalf("pending = %d, want 5", pending)
+	}
+}

@@ -189,7 +189,58 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Offline write-back guard: unreplayed local operations win over
+	// server reconciliation. Pending flag ops override server flags;
+	// pending move/delete/archive/purge keep the message out of this
+	// folder even though the server still lists it here. Conflicted
+	// ops guard too — dismissing the conflict is what hands truth
+	// back to the server.
+	suppressed := map[uint32]bool{}
+	seenOverride := map[uint32]bool{}
+	flaggedOverride := map[uint32]bool{}
+	{
+		var folderName string
+		_ = tx.QueryRow(`SELECT name FROM folders WHERE id=?`, folderID).Scan(&folderName)
+		rows, err := tx.Query(`SELECT op, uid FROM pending_ops
+			WHERE account_id=? AND folder_name=? ORDER BY id`, accountID, folderName)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var kind mail.OpKind
+			var uid uint32
+			if err := rows.Scan(&kind, &uid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			switch kind {
+			case mail.OpMarkSeen:
+				seenOverride[uid] = true
+			case mail.OpMarkUnseen:
+				seenOverride[uid] = false
+			case mail.OpFlag:
+				flaggedOverride[uid] = true
+			case mail.OpUnflag:
+				flaggedOverride[uid] = false
+			default:
+				suppressed[uid] = true
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+
 	for _, m := range sync.New {
+		if suppressed[m.UID] {
+			continue
+		}
+		if seen, ok := seenOverride[m.UID]; ok {
+			m.Seen = seen
+		}
+		if flagged, ok := flaggedOverride[m.UID]; ok {
+			m.Flagged = flagged
+		}
 		// Envelope + structure only: body_text stays empty, the body
 		// lands in message_bodies when fetched. On conflict the stored
 		// body/snippet are preserved (a UIDValidity refetch must not
@@ -269,6 +320,12 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	present := make([]string, 0, len(sync.Present))
 	for _, flag := range sync.Present {
 		present = append(present, fmt.Sprintf("%d", flag.UID))
+		if seen, ok := seenOverride[flag.UID]; ok {
+			flag.Seen = seen
+		}
+		if flagged, ok := flaggedOverride[flag.UID]; ok {
+			flag.Flagged = flagged
+		}
 		if _, err := tx.Exec(`UPDATE messages SET seen=?, flagged=?
 			WHERE folder_id=? AND uid=?`,
 			boolToInt(flag.Seen), boolToInt(flag.Flagged), folderID, flag.UID); err != nil {
