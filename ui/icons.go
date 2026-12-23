@@ -3,7 +3,13 @@ package ui
 import (
 	gui "github.com/egoist/mygo/ui"
 	components "github.com/oneo-me/onevra/source/components"
+
+	"github.com/learningdog1/mailprune/assets"
 )
+
+// logoSVG is the brand mark ("纸飞机叶", P14): colored fills, warm
+// paper background baked in, so it reads the same in light and dark.
+var logoSVG = gui.MustParseSVG(assets.LogoSVG)
 
 // Linear SVG icons (24x24, stroke=currentColor so they follow the
 // theme text color in light and dark). No emoji anywhere in the UI.

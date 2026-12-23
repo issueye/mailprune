@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="112" alt="MailPrune Logo"></p>
+
 # MailPrune
 
 本地邮箱客户端：单可执行文件 + 本地 SQLite + 桌面原生界面，

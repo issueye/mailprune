@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo"
 	gui "github.com/egoist/mygo/ui"
 
+	"github.com/learningdog1/mailprune/assets"
 	"github.com/learningdog1/mailprune/internal/app"
 )
 
@@ -42,6 +43,9 @@ func Run() error {
 			Content:   gui.View(state.view),
 		})
 		state.win = win
+		// Window/taskbar icon (Windows/Linux) and Dock icon (macOS).
+		_ = win.SetIcon(assets.LogoPNG)
+		_ = mygo.App.Dock.SetIcon(assets.LogoPNG)
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if state.closeToTray && !state.quitting && state.tray != nil {
 				e.PreventDefault()

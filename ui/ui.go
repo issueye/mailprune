@@ -686,9 +686,7 @@ func (s *uiState) header(c *gui.Context) {
 		s.win.ToggleMaximize()
 	}
 	row.Children(func() {
-		gui.Box(c).Size(24, 24).Radius(6).Center().Background(t.Accent).Children(func() {
-			gui.Text(c, "M").Bold().TextColor(t.AccentText)
-		})
+		gui.Icon(c, logoSVG).Size(28, 28).Label("MailPrune")
 		gui.Column(c).Gap(0).Children(func() {
 			gui.Text(c, "MailPrune").FontSize(fontBody).Bold()
 			gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(fontMeta).TextColor(t.TextMuted)

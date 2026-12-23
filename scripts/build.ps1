@@ -9,6 +9,11 @@ if (-not $Version) {
 $Commit = (git rev-parse --short HEAD 2>$null); if (-not $Commit) { $Commit = "dev" }
 $Ldflags = "-s -w -X github.com/learningdog1/mailprune/internal/version.Version=$Version -X github.com/learningdog1/mailprune/internal/version.Commit=$Commit"
 New-Item -ItemType Directory -Force dist | Out-Null
+# Windows exe icon: generate .syso resources (pure Go, tools/genicon).
+foreach ($arch in @("amd64","arm64")) {
+  go run ./tools/genicon -syso $arch -o "cmd/mail-desktop/mailprune_windows_$arch.syso"
+  if ($LASTEXITCODE -ne 0) { throw "genicon failed: $arch" }
+}
 foreach ($target in @("windows/amd64","windows/arm64","darwin/amd64","darwin/arm64","linux/amd64","linux/arm64")) {
   $os, $arch = $target.Split("/")
   $out = "dist/mailprune-$Version-$os-$arch"
@@ -19,3 +24,4 @@ foreach ($target in @("windows/amd64","windows/arm64","darwin/amd64","darwin/arm
   if ($LASTEXITCODE -ne 0) { throw "build failed: $target" }
 }
 Write-Host "done: dist/"
+Remove-Item -Force -ErrorAction SilentlyContinue cmd/mail-desktop/mailprune_windows_*.syso

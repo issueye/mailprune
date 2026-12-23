@@ -1,11 +1,7 @@
 package ui
 
 import (
-	"bytes"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"net/url"
 	"strings"
 
@@ -13,6 +9,7 @@ import (
 	gui "github.com/egoist/mygo/ui"
 	components "github.com/oneo-me/onevra/source/components"
 
+	"github.com/learningdog1/mailprune/assets"
 	"github.com/learningdog1/mailprune/internal/config"
 	"github.com/learningdog1/mailprune/internal/mailbox"
 )
@@ -194,44 +191,9 @@ func (s *uiState) applyImageRules(allowed bool) {
 	s.mailViewKey = ""
 }
 
-// trayIconPNG draws the tray icon: terracotta rounded square, white M.
-func trayIconPNG() []byte {
-	const n = 32
-	img := image.NewRGBA(image.Rect(0, 0, n, n))
-	terra := color.RGBA{0xc0, 0x56, 0x2f, 0xff}
-	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
-	for y := 0; y < n; y++ {
-		for x := 0; x < n; x++ {
-			// Rounded corners.
-			cx, cy := x, y
-			if cx > n/2 {
-				cx = n - 1 - cx
-			}
-			if cy > n/2 {
-				cy = n - 1 - cy
-			}
-			if cx < 6 && cy < 6 && (6-cx)*(6-cx)+(6-cy)*(6-cy) > 36 {
-				continue
-			}
-			img.Set(x, y, terra)
-		}
-	}
-	// M: two stems and a V, 3px strokes.
-	for y := 8; y < 24; y++ {
-		for _, x := range []int{7, 8, 9, 22, 23, 24} {
-			img.Set(x, y, white)
-		}
-	}
-	for i := 0; i < 7; i++ {
-		for _, dx := range []int{0, 1} {
-			img.Set(10+i+dx, 9+i, white)
-			img.Set(21-i-dx, 9+i, white)
-		}
-	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
-}
+// trayIconPNG is the brand logo at 64px (HiDPI trays scale it down;
+// the plane/leaf color blocks stay readable at 16px).
+func trayIconPNG() []byte { return assets.Logo64PNG }
 
 // trayMenu builds the tray menu; the unread item is kept so its
 // label can follow the badge.
