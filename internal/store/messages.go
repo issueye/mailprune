@@ -35,6 +35,9 @@ type Message struct {
 	FolderName    string
 	FolderSpecial mail.SpecialUse
 	Message       mail.Message
+	// Attachments is filled by GetMessage (detail); list rows leave it
+	// empty and rely on Message.HasAttachments.
+	Attachments []Attachment
 }
 
 // UpsertFolder creates or refreshes a folder row, returning it.
@@ -187,29 +190,76 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	defer func() { _ = tx.Rollback() }()
 
 	for _, m := range sync.New {
-		attachments, _ := json.Marshal(m.Attachments)
-		if m.Attachments == nil {
-			attachments = []byte("[]")
-		}
-		_, err := tx.Exec(`INSERT INTO messages
+		// Envelope + structure only: body_text stays empty, the body
+		// lands in message_bodies when fetched. On conflict the stored
+		// body/snippet are preserved (a UIDValidity refetch must not
+		// blank already-read mail).
+		res, err := tx.Exec(`INSERT INTO messages
 			(account_id, folder_id, uid, message_id, subject, from_name, from_addr,
 			 to_addrs, date_ms, snippet, body_text, remote_images, seen, flagged,
 			 has_attachments, size, attachments_json)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, '[]')
 			ON CONFLICT(folder_id, uid) DO UPDATE SET
 				message_id=excluded.message_id, subject=excluded.subject,
 				from_name=excluded.from_name, from_addr=excluded.from_addr,
 				to_addrs=excluded.to_addrs, date_ms=excluded.date_ms,
-				snippet=excluded.snippet, body_text=excluded.body_text,
-				remote_images=excluded.remote_images, seen=excluded.seen,
-				flagged=excluded.flagged, has_attachments=excluded.has_attachments,
-				size=excluded.size, attachments_json=excluded.attachments_json`,
+				seen=excluded.seen, flagged=excluded.flagged,
+				has_attachments=excluded.has_attachments, size=excluded.size`,
 			accountID, folderID, m.UID, m.MessageID, m.Subject, m.FromName, m.FromAddr,
-			m.ToAddrs, m.DateUnixMilli, m.Snippet, m.BodyText, boolToInt(m.RemoteImages),
+			m.ToAddrs, m.DateUnixMilli, m.Snippet,
 			boolToInt(m.Seen), boolToInt(m.Flagged), boolToInt(m.HasAttachments),
-			m.Size, string(attachments))
+			m.Size)
 		if err != nil {
 			return fmt.Errorf("store: upsert message uid %d: %w", m.UID, err)
+		}
+		_ = res
+		var messageID int64
+		if err := tx.QueryRow(`SELECT id FROM messages WHERE folder_id=? AND uid=?`,
+			folderID, m.UID).Scan(&messageID); err != nil {
+			return err
+		}
+		for _, meta := range m.Attachments {
+			if err := upsertAttachmentMeta(tx, messageID, meta); err != nil {
+				return fmt.Errorf("store: attachment meta uid %d: %w", m.UID, err)
+			}
+		}
+		// FTS row: insert once, then keep envelope columns fresh without
+		// touching the indexed body.
+		if _, err := tx.Exec(`INSERT INTO messages_fts
+			(rowid, subject, from_name, from_addr, body)
+			SELECT ?, ?, ?, ?, COALESCE((SELECT text_plain FROM message_bodies
+				WHERE message_id=?), '')
+			WHERE NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid=?)`,
+			messageID, m.Subject, m.FromName, m.FromAddr, messageID, messageID); err != nil {
+			return fmt.Errorf("store: index message uid %d: %w", m.UID, err)
+		}
+		if _, err := tx.Exec(`UPDATE messages_fts SET subject=?, from_name=?, from_addr=?
+			WHERE rowid=?`, m.Subject, m.FromName, m.FromAddr, messageID); err != nil {
+			return fmt.Errorf("store: index message uid %d: %w", m.UID, err)
+		}
+		// A body that arrived with the sync payload (tests, future
+		// adapters) is stored through the same path as a fetch.
+		if m.BodyFetched {
+			links := []byte("[]")
+			if _, err := tx.Exec(`INSERT INTO message_bodies
+				(message_id, text_plain, remote_images, links_json, fetched_at)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(message_id) DO UPDATE SET
+					text_plain=excluded.text_plain,
+					remote_images=excluded.remote_images,
+					links_json=excluded.links_json, fetched_at=excluded.fetched_at`,
+				messageID, m.BodyText, boolToInt(m.RemoteImages), string(links),
+				time.Now().UnixMilli()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE messages SET snippet=? WHERE id=?`,
+				snippetOf(m.BodyText), messageID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE messages_fts SET body=? WHERE rowid=?`,
+				m.BodyText, messageID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -223,12 +273,21 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		}
 	}
 	if len(present) == 0 {
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
+			(SELECT id FROM messages WHERE folder_id=?)`, folderID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM messages WHERE folder_id=?`, folderID); err != nil {
 			return err
 		}
 	} else {
 		// UIDs are integers from the protocol layer; inlining the list is
 		// safe and avoids a variable-length placeholder dance.
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
+			(SELECT id FROM messages WHERE folder_id=? AND uid NOT IN (`+
+			strings.Join(present, ",")+`))`, folderID); err != nil {
+			return fmt.Errorf("store: delete vanished index: %w", err)
+		}
 		if _, err := tx.Exec(`DELETE FROM messages WHERE folder_id=? AND uid NOT IN (`+
 			strings.Join(present, ",")+`)`, folderID); err != nil {
 			return fmt.Errorf("store: delete vanished: %w", err)
@@ -243,31 +302,39 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	return tx.Commit()
 }
 
+// messageColumns expects joins: accounts a, folders f, and
+// LEFT JOIN message_bodies b ON b.message_id=m.id.
 const messageColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
 	m.uid, m.message_id, m.subject, m.from_name, m.from_addr, m.to_addrs,
-	m.date_ms, m.snippet, m.body_text, m.remote_images, m.seen, m.flagged,
-	m.has_attachments, m.size, m.attachments_json`
+	m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0),
+	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
+	COALESCE(b.links_json, '[]'), m.seen, m.flagged,
+	m.has_attachments, m.size`
 
 func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	var m Message
-	var remote, seen, flagged, hasAtt int
-	var attachments string
+	var remote, allowed, seen, flagged, hasAtt int
+	var fetchedAt int64
+	var links string
 	err := row.Scan(&m.ID, &m.AccountID, &m.AccountEmail, &m.FolderID, &m.FolderName,
 		&m.FolderSpecial, &m.Message.UID, &m.Message.MessageID, &m.Message.Subject,
 		&m.Message.FromName, &m.Message.FromAddr, &m.Message.ToAddrs,
 		&m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText,
-		&remote, &seen, &flagged, &hasAtt, &m.Message.Size, &attachments)
+		&fetchedAt, &remote, &allowed, &links, &seen, &flagged, &hasAtt,
+		&m.Message.Size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Message{}, ErrNotFound
 	}
 	if err != nil {
 		return Message{}, err
 	}
+	m.Message.BodyFetched = fetchedAt != 0
 	m.Message.RemoteImages = remote != 0
+	m.Message.ImagesAllowed = allowed != 0
 	m.Message.Seen = seen != 0
 	m.Message.Flagged = flagged != 0
 	m.Message.HasAttachments = hasAtt != 0
-	_ = json.Unmarshal([]byte(attachments), &m.Message.Attachments)
+	_ = json.Unmarshal([]byte(links), &m.Message.Links)
 	return m, nil
 }
 
@@ -279,7 +346,8 @@ func (s *Store) ListMessages(accountID, folderID int64, special mail.SpecialUse,
 	}
 	query := `SELECT ` + messageColumns + ` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
-		JOIN folders f ON f.id=m.folder_id WHERE `
+		JOIN folders f ON f.id=m.folder_id
+		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE `
 	var args []any
 	if accountID == 0 {
 		if special == "" {
@@ -309,11 +377,25 @@ func (s *Store) ListMessages(accountID, folderID int64, special mail.SpecialUse,
 	return out, rows.Err()
 }
 
-// GetMessage returns one message with body for the detail pane.
+// GetMessage returns one message with body and attachment rows for the
+// detail pane.
 func (s *Store) GetMessage(id int64) (Message, error) {
-	return scanMessage(s.db.QueryRow(`SELECT `+messageColumns+` FROM messages m
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+messageColumns+` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
-		JOIN folders f ON f.id=m.folder_id WHERE m.id=?`, id))
+		JOIN folders f ON f.id=m.folder_id
+		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE m.id=?`, id))
+	if err != nil {
+		return Message{}, err
+	}
+	attachments, err := s.Attachments(id)
+	if err != nil {
+		return Message{}, err
+	}
+	m.Attachments = attachments
+	for _, att := range attachments {
+		m.Message.Attachments = append(m.Message.Attachments, att.Meta)
+	}
+	return m, nil
 }
 
 // UnreadByAccount returns inbox unread counts keyed by account id.

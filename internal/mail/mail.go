@@ -59,17 +59,41 @@ type Folder struct {
 	Selectable bool
 }
 
-// Attachment is one attachment's metadata. Bodies are fetched on demand
-// in a later phase; sync only records what exists.
+// Attachment is one attachment's metadata, recorded from BODYSTRUCTURE
+// at sync time. The bytes are fetched on demand by PartID (the IMAP
+// body-part path, e.g. "2" or "1.2") and decoded per Encoding.
 type Attachment struct {
+	PartID   string
 	Filename string
 	MimeType string
 	Size     int64
+	// ContentID is the part's Content-ID without angle brackets, for
+	// inline images referenced from HTML.
+	ContentID string
+	Encoding  string
+	Inline    bool
 }
 
-// Message is one synced message: envelope, flags and the plain-text body
-// (HTML is converted to text at sync time; remote images are never
-// loaded, only flagged so the UI can say they were blocked).
+// Link is one hyperlink found in a body. Domain is the real target host,
+// shown next to the link text so a spoofed label cannot hide it.
+type Link struct {
+	Text   string
+	URL    string
+	Domain string
+}
+
+// BodyContent is one fetched body: plain text (HTML converted), whether
+// remote images were blocked, and the links it carries.
+type BodyContent struct {
+	Text         string
+	RemoteImages bool
+	Links        []Link
+}
+
+// Message is one synced message: envelope, flags and attachment
+// metadata from sync; BodyText is filled only once the body has been
+// fetched (progressively in the background, or on open). Remote images
+// are never loaded, only flagged so the UI can say they were blocked.
 type Message struct {
 	UID            uint32
 	MessageID      string
@@ -80,7 +104,10 @@ type Message struct {
 	DateUnixMilli  int64
 	Snippet        string
 	BodyText       string
+	BodyFetched    bool
 	RemoteImages   bool
+	ImagesAllowed  bool
+	Links          []Link
 	Seen           bool
 	Flagged        bool
 	HasAttachments bool

@@ -6,6 +6,8 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +43,11 @@ type uiState struct {
 	detail        *store.Message
 	detailOpen    bool // narrow window: detail replaces list
 	search        string
+	searchApplied string
+	filterAttach  bool
+	filterDays    int // 0 all, else last N days
+	bodyLoading   bool
+	preview       map[int64]*gui.Bitmap
 	syncing       bool
 	note          string
 
@@ -116,7 +123,24 @@ func (s *uiState) refresh() {
 			}
 		}
 	}
-	messages, err := s.app.Mailbox.Messages(ctx, s.viewAccountID, s.selectedFold, s.selectedSpec)
+	var messages []store.Message
+	if strings.TrimSpace(s.searchApplied) != "" {
+		query := store.SearchQuery{
+			Text: s.searchApplied, AccountID: s.viewAccountID,
+			HasAttachments: s.filterAttach, Limit: 200,
+		}
+		if s.viewAccountID == 0 {
+			query.Special = s.selectedSpec
+		} else {
+			query.FolderID = s.selectedFold
+		}
+		if s.filterDays > 0 {
+			query.FromMs = time.Now().AddDate(0, 0, -s.filterDays).UnixMilli()
+		}
+		messages, err = s.app.Mailbox.Search(ctx, query)
+	} else {
+		messages, err = s.app.Mailbox.Messages(ctx, s.viewAccountID, s.selectedFold, s.selectedSpec)
+	}
 	if err != nil {
 		s.loadErr = err.Error()
 		return
@@ -180,9 +204,34 @@ func (s *uiState) selectFolder(f store.Folder) {
 
 func (s *uiState) selectMessage(id int64) {
 	s.selectedMsg = id
-	if m, err := s.app.Mailbox.Message(context.Background(), id); err == nil {
-		s.detail = &m
+	m, err := s.app.Mailbox.Message(context.Background(), id)
+	if err != nil {
+		return
 	}
+	s.detail = &m
+	if m.Message.BodyFetched || s.bodyLoading {
+		return
+	}
+	// Body not landed yet: fetch on open (progressive backfill may
+	// already be on it; EnsureBody is idempotent).
+	s.bodyLoading = true
+	s.runAsync(func() {
+		fresh, err := s.app.Mailbox.EnsureBody(context.Background(), id)
+		apply := func() {
+			s.bodyLoading = false
+			if err != nil {
+				s.note = "正文拉取失败（离线时已同步邮件仍可读）：" + err.Error()
+			} else if s.selectedMsg == id {
+				s.detail = &fresh
+			}
+			s.refresh()
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
+		}
+	})
 }
 
 // runAsync runs work off the UI thread; in tests (no window) inline.
@@ -364,7 +413,19 @@ func (s *uiState) header(c *gui.Context) {
 			}
 		}
 		components.TextBox(c, &s.search, components.TextBoxOptions{}).
-			Width(240).Placeholder(placeholder)
+			Width(220).Placeholder(placeholder)
+		if components.Button(c, "搜索", components.ButtonSecondary).Clicked() {
+			s.searchApplied = strings.TrimSpace(s.search)
+			s.selectedMsg = 0
+			s.detail = nil
+			s.refresh()
+		}
+		if s.searchApplied != "" {
+			if components.Button(c, "清除", components.ButtonSecondary).Clicked() {
+				s.search, s.searchApplied = "", ""
+				s.refresh()
+			}
+		}
 		syncLabel := "↻ 同步"
 		if s.syncing {
 			syncLabel = "同步中…"
@@ -618,20 +679,32 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		col.Width(330)
 	}
 	col.Children(func() {
+		if s.searchApplied != "" {
+			title = "搜索：" + s.searchApplied
+		}
 		gui.Row(c).FillWidth().Padding(14, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
-			gui.Text(c, title).FontSize(17).Bold()
-			gui.Text(c, fmt.Sprintf("%d 封", len(s.visibleMessages()))).
+			gui.Text(c, title).FontSize(17).Bold().SingleLine()
+			gui.Text(c, fmt.Sprintf("%d 封", len(s.messages))).
 				FontSize(11).TextColor(t.TextMuted)
 		})
+		if s.searchApplied != "" {
+			s.searchFilters(c)
+		}
 		if s.pendingDelete != 0 {
 			s.accountManagement(c)
 			return
 		}
-		messages := s.visibleMessages()
+		messages := s.messages
 		if len(messages) == 0 {
 			gui.Column(c).Padding(20, 16).Gap(6).Children(func() {
-				gui.Text(c, "这个文件夹是空的").Bold()
-				gui.Text(c, "点右上「同步」拉取最新邮件。").FontSize(12).TextColor(t.TextMuted)
+				if s.searchApplied != "" {
+					gui.Text(c, "没有匹配的邮件").Bold()
+					gui.Text(c, "本地全文搜索：主题/发件人/正文，离线可用。").
+						FontSize(12).TextColor(t.TextMuted)
+				} else {
+					gui.Text(c, "这个文件夹是空的").Bold()
+					gui.Text(c, "点右上「同步」拉取最新邮件。").FontSize(12).TextColor(t.TextMuted)
+				}
 			})
 			return
 		}
@@ -645,20 +718,38 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 	})
 }
 
-func (s *uiState) visibleMessages() []store.Message {
-	query := strings.ToLower(strings.TrimSpace(s.search))
-	if query == "" {
-		return s.messages
-	}
-	out := []store.Message{}
-	for _, m := range s.messages {
-		hay := strings.ToLower(m.Message.Subject + " " + m.Message.FromName + " " +
-			m.Message.FromAddr + " " + m.Message.Snippet)
-		if strings.Contains(hay, query) {
-			out = append(out, m)
+// searchFilters is the filter row under the list title while searching:
+// attachment presence and date window; scope follows the current view.
+func (s *uiState) searchFilters(c *gui.Context) {
+	gui.Row(c).FillWidth().Padding(0, 16, 8, 16).Gap(6).AlignItems(gui.Center).Children(func() {
+		attachLabel := "全部"
+		if s.filterAttach {
+			attachLabel = "有附件 ✓"
 		}
-	}
-	return out
+		if components.Button(c, attachLabel, components.ButtonSecondary).Clicked() {
+			s.filterAttach = !s.filterAttach
+			s.refresh()
+		}
+		daysLabel := map[int]string{0: "全部日期", 1: "近 1 天", 7: "近 7 天", 30: "近 30 天"}[s.filterDays]
+		if components.Button(c, daysLabel, components.ButtonSecondary).Clicked() {
+			switch s.filterDays {
+			case 0:
+				s.filterDays = 1
+			case 1:
+				s.filterDays = 7
+			case 7:
+				s.filterDays = 30
+			default:
+				s.filterDays = 0
+			}
+			s.refresh()
+		}
+		scope := "全部账号"
+		if s.viewAccountID != 0 {
+			scope = "当前账号"
+		}
+		gui.Text(c, scope).FontSize(11)
+	})
 }
 
 func (s *uiState) messageRow(c *gui.Context, m store.Message) {
@@ -675,7 +766,7 @@ func (s *uiState) messageRow(c *gui.Context, m store.Message) {
 		// Account color bar in the unified view; slot kept otherwise so
 		// rows do not shift between views.
 		bar := gui.Box(c).Width(3).FillHeight().Radius(2)
-		if s.viewAccountID == 0 {
+		if s.viewAccountID == 0 || s.searchApplied != "" {
 			if v := s.accountView(m.AccountID); v != nil {
 				bar.Background(hexColor(v.Color))
 			}
@@ -710,7 +801,7 @@ func (s *uiState) messageRow(c *gui.Context, m store.Message) {
 				subj.TextColor(t.TextMuted)
 			}
 			snippet := m.Message.Snippet
-			if s.viewAccountID == 0 {
+			if s.viewAccountID == 0 || s.searchApplied != "" {
 				if _, domain, ok := strings.Cut(m.AccountEmail, "@"); ok {
 					snippet += "  [" + domain + "]"
 				}
@@ -818,29 +909,144 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 					gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
 						Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).
 						Children(func() {
-							gui.Text(c, "🛡 已拦截远程图片（防追踪像素）").FontSize(12).Grow(1)
+							label := "🛡 已拦截远程图片（防追踪像素）"
+							if m.Message.ImagesAllowed {
+								label = "已放行远程图片（文本视图不加载图片）"
+							}
+							gui.Text(c, label).FontSize(12).Grow(1)
+							btn := "显示图片"
+							if m.Message.ImagesAllowed {
+								btn = "重新拦截"
+							}
+							if components.Button(c, btn, components.ButtonSecondary).Clicked() {
+								_ = s.app.Mailbox.SetImagesAllowed(context.Background(),
+									m.ID, !m.Message.ImagesAllowed)
+								s.refresh()
+							}
 						})
 				}
 				body := m.Message.BodyText
-				if strings.TrimSpace(body) == "" {
+				switch {
+				case s.bodyLoading && !m.Message.BodyFetched:
+					body = "正文拉取中…"
+				case !m.Message.BodyFetched:
+					body = "（正文尚未拉取，联网后自动补齐；已同步邮件断网可读）"
+				case strings.TrimSpace(body) == "":
 					body = "（无正文）"
 				}
 				gui.Text(c, body)
-				if len(m.Message.Attachments) > 0 {
-					gui.Row(c).FillWidth().Gap(8).Children(func() {
-						for _, att := range m.Message.Attachments {
-							gui.Column(c).Padding(9, 12).Radius(10).Gap(2).
-								Background(t.Background).Border(1, t.Border).Children(func() {
-								gui.Text(c, "📄 "+att.Filename).FontSize(12).Bold().SingleLine()
-								gui.Text(c, fmt.Sprintf("%s · P2 可下载", fmtSize(att.Size))).
-									FontSize(11).TextColor(t.TextMuted).SingleLine()
-							})
+				if len(m.Message.Links) > 0 {
+					gui.Column(c).FillWidth().Gap(4).Children(func() {
+						gui.Text(c, "链接（真实域名）").FontSize(12).Bold()
+						for _, link := range m.Message.Links {
+							label := link.Domain
+							if link.Text != "" && link.Text != link.URL {
+								label = link.Text + " → " + link.Domain
+							}
+							gui.Text(c, "🔗 "+label).FontSize(12).
+								TextColor(t.TextMuted).SingleLine()
+						}
+					})
+				}
+				if len(m.Attachments) > 0 {
+					gui.Column(c).FillWidth().Gap(8).Children(func() {
+						gui.Text(c, "附件").FontSize(12).Bold()
+						for _, att := range m.Attachments {
+							s.attachmentCard(c, att)
 						}
 					})
 				}
 			})
 		})
 	})
+}
+
+// attachmentCard is one attachment: metadata, download/save actions and
+// image preview once downloaded.
+func (s *uiState) attachmentCard(c *gui.Context, att store.Attachment) {
+	t := c.Theme()
+	gui.Column(c).Key(fmt.Sprintf("att-%d", att.ID)).FillWidth().Padding(9, 12).
+		Radius(10).Gap(6).Background(t.Background).Border(1, t.Border).Children(func() {
+		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
+			gui.Column(c).Grow(1).Gap(0).Children(func() {
+				name := att.Meta.Filename
+				if name == "" {
+					name = "（未命名附件）"
+				}
+				gui.Text(c, "📄 "+name).FontSize(12).Bold().SingleLine()
+				gui.Text(c, fmt.Sprintf("%s · %s", fmtSize(att.Meta.Size), att.Meta.MimeType)).
+					FontSize(11).TextColor(t.TextMuted).SingleLine()
+			})
+			if !att.Downloaded() {
+				if components.Button(c, "下载", components.ButtonSecondary).Clicked() {
+					s.downloadAttachment(att.ID)
+				}
+			} else {
+				if components.Button(c, "保存副本", components.ButtonSecondary).Clicked() {
+					s.saveAttachment(att)
+				}
+			}
+		})
+		if att.Downloaded() && strings.HasPrefix(att.Meta.MimeType, "image/") {
+			if bitmap := s.previewBitmap(att); bitmap != nil {
+				gui.Image(c, bitmap).Width(320)
+			}
+		}
+	})
+}
+
+func (s *uiState) downloadAttachment(id int64) {
+	s.note = "附件下载中…"
+	s.runAsync(func() {
+		_, err := s.app.Mailbox.DownloadAttachment(context.Background(), id)
+		apply := func() {
+			if err != nil {
+				s.note = "附件下载失败：" + err.Error()
+			} else {
+				s.note = "附件已下载到本地（内容寻址去重）"
+			}
+			s.refresh()
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
+		}
+	})
+}
+
+func (s *uiState) saveAttachment(att store.Attachment) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		s.note = "保存失败：" + err.Error()
+		return
+	}
+	path, err := s.app.Mailbox.SaveAttachmentCopy(att, filepath.Join(home, "Downloads"))
+	if err != nil {
+		s.note = "保存失败：" + err.Error()
+		return
+	}
+	s.note = "已保存到 " + path
+}
+
+// previewBitmap decodes a downloaded image attachment once and caches it.
+func (s *uiState) previewBitmap(att store.Attachment) *gui.Bitmap {
+	if s.preview == nil {
+		s.preview = map[int64]*gui.Bitmap{}
+	}
+	if bitmap, ok := s.preview[att.ID]; ok {
+		return bitmap
+	}
+	data, err := s.app.Mailbox.AttachmentBytes(att)
+	if err != nil {
+		return nil
+	}
+	bitmap, err := gui.DecodeBitmapScaled(data, 640)
+	if err != nil {
+		return nil
+	}
+	s.preview[att.ID] = bitmap
+	return bitmap
 }
 
 func fmtSize(n int64) string {

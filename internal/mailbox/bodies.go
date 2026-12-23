@@ -1,0 +1,264 @@
+package mailbox
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/learningdog1/mailprune/internal/provider"
+	"github.com/learningdog1/mailprune/internal/store"
+)
+
+// progressiveBodyBatch bounds how many bodies one sync round backfills
+// in the background, newest first. Opening a message fetches its body
+// immediately regardless of the batch.
+const progressiveBodyBatch = 50
+
+func (s *Service) fetcher() (provider.Fetcher, error) {
+	fetcher, ok := s.syncer.(provider.Fetcher)
+	if !ok || fetcher == nil {
+		return nil, fmt.Errorf("正文拉取未配置")
+	}
+	return fetcher, nil
+}
+
+// EnsureBody returns the message with its body, fetching and storing it
+// first when it has not landed yet. Already-fetched bodies are served
+// from disk, so reading works offline.
+func (s *Service) EnsureBody(ctx context.Context, messageID int64) (store.Message, error) {
+	message, err := s.store.GetMessage(messageID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	if message.Message.BodyFetched {
+		return message, nil
+	}
+	if err := s.fetchBody(ctx, message.AccountID, store.BodyRef{
+		MessageID: message.ID, FolderName: message.FolderName,
+		UID: message.Message.UID,
+	}); err != nil {
+		return message, err
+	}
+	return s.store.GetMessage(messageID)
+}
+
+func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.BodyRef) error {
+	fetcher, err := s.fetcher()
+	if err != nil {
+		return err
+	}
+	account, err := s.store.GetAccount(accountID)
+	if err != nil {
+		return err
+	}
+	secret, err := s.store.Secret(accountID)
+	if err != nil {
+		return err
+	}
+	body, attachments, err := fetcher.FetchBody(ctx, account.Settings, secret,
+		ref.FolderName, ref.UID)
+	if err != nil {
+		return err
+	}
+	return s.store.SaveBody(ref.MessageID, body, attachments)
+}
+
+// backfillBodies progressively fetches missing bodies after a sync
+// round. Failures are logged, not fatal: the envelope sync already
+// succeeded and the next round (or opening the mail) retries.
+func (s *Service) backfillBodies(ctx context.Context, accountID int64) {
+	refs, err := s.store.PendingBodies(accountID, progressiveBodyBatch)
+	if err != nil {
+		s.log.Warn("Pending bodies", map[string]any{"error": err.Error()})
+		return
+	}
+	for _, ref := range refs {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.fetchBody(ctx, accountID, ref); err != nil {
+			s.log.Warn("Body fetch failed", map[string]any{
+				"folder": ref.FolderName, "uid": ref.UID, "error": err.Error()})
+			return // likely offline/auth: stop hammering, next round retries
+		}
+	}
+}
+
+// SetImagesAllowed records the per-message remote-image choice. The
+// text view never loads remote images either way; the flag is the
+// user's recorded consent for a future rendering surface.
+func (s *Service) SetImagesAllowed(ctx context.Context, messageID int64, allowed bool) error {
+	return s.store.SetImagesAllowed(messageID, allowed)
+}
+
+// DownloadAttachment fetches one attachment's bytes into the
+// content-addressed store (attachments/<sha256-prefix>/<sha256>) and
+// returns the updated row. Identical bytes deduplicate to one file.
+func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (store.Attachment, error) {
+	attachment, err := s.store.GetAttachment(attachmentID)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	if attachment.Downloaded() {
+		if _, err := os.Stat(s.attachmentPath(attachment.StoragePath)); err == nil {
+			return attachment, nil
+		}
+		// File vanished (user cleaned the data dir): refetch below.
+	}
+	message, err := s.store.GetMessage(attachment.MessageID)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	if attachment.Meta.PartID == "" {
+		// Legacy metadata without a part id: refetch the body first,
+		// which replaces it with structured rows.
+		if _, err := s.EnsureBody(ctx, attachment.MessageID); err != nil {
+			return store.Attachment{}, err
+		}
+		fresh, err := s.store.Attachments(attachment.MessageID)
+		if err != nil {
+			return store.Attachment{}, err
+		}
+		found := false
+		for _, candidate := range fresh {
+			if candidate.Meta.Filename == attachment.Meta.Filename &&
+				candidate.Meta.PartID != "" {
+				attachment, found = candidate, true
+				break
+			}
+		}
+		if !found {
+			return store.Attachment{}, fmt.Errorf("附件在服务器上不存在")
+		}
+	}
+	fetcher, err := s.fetcher()
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	account, err := s.store.GetAccount(message.AccountID)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	secret, err := s.store.Secret(message.AccountID)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	data, err := fetcher.FetchAttachment(ctx, account.Settings, secret,
+		message.FolderName, message.Message.UID,
+		attachment.Meta.PartID, attachment.Meta.Encoding)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	relPath, err := s.storeAttachmentBytes(data)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	sum := sha256.Sum256(data)
+	if err := s.store.MarkAttachmentDownloaded(attachment.ID,
+		hex.EncodeToString(sum[:]), relPath, int64(len(data))); err != nil {
+		return store.Attachment{}, err
+	}
+	return s.store.GetAttachment(attachment.ID)
+}
+
+func (s *Service) attachmentPath(relPath string) string {
+	return filepath.Join(s.AttachmentsDir, filepath.FromSlash(relPath))
+}
+
+// storeAttachmentBytes writes bytes content-addressed, deduplicating.
+func (s *Service) storeAttachmentBytes(data []byte) (string, error) {
+	if s.AttachmentsDir == "" {
+		return "", fmt.Errorf("附件目录未配置")
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	relPath := digest[:2] + "/" + digest
+	absPath := s.attachmentPath(relPath)
+	if _, err := os.Stat(absPath); err == nil {
+		return relPath, nil // already stored: dedup
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+		return "", err
+	}
+	tmp := absPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, absPath); err != nil {
+		_ = os.Remove(tmp)
+		if _, statErr := os.Stat(absPath); statErr == nil {
+			return relPath, nil
+		}
+		return "", err
+	}
+	return relPath, nil
+}
+
+// AttachmentBytes returns a downloaded attachment's bytes (image
+// preview). It does not fetch; call DownloadAttachment first.
+func (s *Service) AttachmentBytes(attachment store.Attachment) ([]byte, error) {
+	if !attachment.Downloaded() {
+		return nil, fmt.Errorf("附件尚未下载")
+	}
+	return os.ReadFile(s.attachmentPath(attachment.StoragePath))
+}
+
+// SaveAttachmentCopy copies a downloaded attachment into dir under a
+// traversal-safe version of its filename, suffixing on collision.
+// Returns the written path.
+func (s *Service) SaveAttachmentCopy(attachment store.Attachment, dir string) (string, error) {
+	data, err := s.AttachmentBytes(attachment)
+	if err != nil {
+		return "", err
+	}
+	name := SafeFilename(attachment.Meta.Filename)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, name)
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; ; i++ {
+		file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			if _, err := file.Write(data); err != nil {
+				_ = file.Close()
+				return "", err
+			}
+			return target, file.Close()
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		target = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+	}
+}
+
+// SafeFilename strips any directory components and hostile characters
+// from a server-supplied filename.
+func SafeFilename(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || strings.ContainsRune(`<>:"|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	name = strings.Trim(name, ". ")
+	if name == "" {
+		return "attachment"
+	}
+	return name
+}
+
+// Search runs a local full-text search. accountID 0 is every account.
+func (s *Service) Search(ctx context.Context, query store.SearchQuery) ([]store.Message, error) {
+	return s.store.Search(query)
+}

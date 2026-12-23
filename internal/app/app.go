@@ -63,10 +63,12 @@ func New(opts Options) (*App, error) {
 	if syncer == nil {
 		syncer = generic
 	}
+	service := mailbox.New(st, tester, syncer, log)
+	service.AttachmentsDir = dirs.Attachments
 	return &App{
 		Cfg:     cfg,
 		Store:   st,
-		Mailbox: mailbox.New(st, tester, syncer, log),
+		Mailbox: service,
 		Log:     log,
 		Dirs:    dirs,
 	}, nil

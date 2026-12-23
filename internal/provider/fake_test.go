@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math/big"
 	"mime"
+	"mime/multipart"
 	"net"
 	"net/mail"
 	"sort"
@@ -323,6 +324,8 @@ func (f *fakeIMAP) serve(conn net.Conn) {
 }
 
 // serveFetch answers "UID FETCH <set> (<items>)" (rest = "<set> (<items>)").
+// Supported items: UID, FLAGS, ENVELOPE, INTERNALDATE, RFC822.SIZE,
+// BODYSTRUCTURE, BODY[]/BODY.PEEK[] and BODY[part]/BODY.PEEK[part].
 func (f *fakeIMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder, rest string) {
 	setPart, items := rest, ""
 	if i := strings.Index(rest, " "); i >= 0 {
@@ -333,6 +336,14 @@ func (f *fakeIMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder
 	msgs := append([]fakeMsg(nil), f.folders[folder].msgs...)
 	f.mu.Unlock()
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].uid < msgs[j].uid })
+	// Body section request, if any: BODY[] / BODY.PEEK[] / BODY.PEEK[2]...
+	section, hasSection := "", false
+	if i := strings.Index(items, "BODY"); i >= 0 {
+		rest2 := items[i:]
+		if j := strings.Index(rest2, "]"); j >= 0 {
+			section, hasSection = rest2[:j+1], true
+		}
+	}
 	for i, m := range msgs {
 		if want != nil && !want[m.uid] {
 			continue
@@ -350,15 +361,170 @@ func (f *fakeIMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder
 		if strings.Contains(items, "RFC822.SIZE") {
 			fields = append(fields, fmt.Sprintf("RFC822.SIZE %d", len(m.raw)))
 		}
-		if strings.Contains(items, "BODY") {
+		if strings.Contains(items, "BODYSTRUCTURE") {
+			fields = append(fields, "BODYSTRUCTURE "+bodyStructureOf(m.raw))
+		}
+		if hasSection {
 			// Literal must be the last field for the client's parser.
-			_, _ = fmt.Fprintf(w, "* %d FETCH (%s BODY[] {%d}\r\n%s)\r\n",
-				i+1, strings.Join(fields, " "), len(m.raw), m.raw)
+			payload := sectionPayload(m.raw, section)
+			// Responses name the section BODY[...]; PEEK is request-only.
+			label := strings.Replace(section, "BODY.PEEK", "BODY", 1)
+			_, _ = fmt.Fprintf(w, "* %d FETCH (%s %s {%d}\r\n%s)\r\n",
+				i+1, strings.Join(fields, " "), label, len(payload), payload)
 			_ = w.Flush()
 			continue
 		}
 		send("* %d FETCH (%s)", i+1, strings.Join(fields, " "))
 	}
+}
+
+// sectionPayload returns the literal for a BODY[...] section: the whole
+// message for [], the raw (still transfer-encoded) part body for [n.m].
+func sectionPayload(raw, section string) string {
+	open := strings.Index(section, "[")
+	inner := strings.TrimSuffix(section[open+1:], "]")
+	if inner == "" {
+		return raw
+	}
+	var path []int
+	for _, seg := range strings.Split(inner, ".") {
+		n, err := strconv.Atoi(seg)
+		if err != nil {
+			return ""
+		}
+		path = append(path, n)
+	}
+	entity := parseEntity(raw)
+	for depth, n := range path {
+		if entity == nil {
+			return ""
+		}
+		if len(entity.children) > 0 {
+			if n < 1 || n > len(entity.children) {
+				return ""
+			}
+			entity = entity.children[n-1]
+			continue
+		}
+		// Single-part message: part 1 is the body itself.
+		if depth == 0 && n == 1 && len(path) == 1 {
+			return entity.body
+		}
+		return ""
+	}
+	if entity == nil {
+		return ""
+	}
+	return entity.body
+}
+
+// mimeEntity is one parsed MIME node of a fake message.
+type mimeEntity struct {
+	header   mail.Header
+	body     string // raw, still transfer-encoded
+	children []*mimeEntity
+}
+
+func parseEntity(raw string) *mimeEntity {
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		return &mimeEntity{header: mail.Header{}, body: raw}
+	}
+	body, _ := readAllString(msg.Body)
+	entity := &mimeEntity{header: msg.Header, body: body}
+	mediaType, params, _ := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
+		reader := multipart.NewReader(strings.NewReader(body), params["boundary"])
+		for {
+			part, err := reader.NextPart()
+			if err != nil {
+				break
+			}
+			partBody, _ := readAllString(part)
+			child := &mimeEntity{header: mail.Header(part.Header),
+				body: strings.TrimSuffix(partBody, "\r\n")}
+			childType, childParams, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+			if strings.HasPrefix(childType, "multipart/") && childParams["boundary"] != "" {
+				sub := parseEntity("Content-Type: " + part.Header.Get("Content-Type") +
+					"\r\n\r\n" + partBody)
+				child.children = sub.children
+			}
+			entity.children = append(entity.children, child)
+		}
+	}
+	return entity
+}
+
+func readAllString(r interface{ Read([]byte) (int, error) }) (string, error) {
+	var b strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		b.Write(buf[:n])
+		if err != nil {
+			return b.String(), nil
+		}
+	}
+}
+
+// bodyStructureOf renders an extended BODYSTRUCTURE for a raw message.
+func bodyStructureOf(raw string) string {
+	return structureOf(parseEntity(raw))
+}
+
+func structureOf(e *mimeEntity) string {
+	mediaType, params, _ := mime.ParseMediaType(e.header.Get("Content-Type"))
+	if mediaType == "" {
+		mediaType = "text/plain"
+	}
+	typ, subtype, _ := strings.Cut(mediaType, "/")
+	if len(e.children) > 0 {
+		var parts []string
+		for _, child := range e.children {
+			parts = append(parts, structureOf(child))
+		}
+		return "(" + strings.Join(parts, " ") + " " + quoteIMAP(subtype) +
+			` ("boundary" ` + quoteIMAP(params["boundary"]) + ") NIL NIL)"
+	}
+	paramList := "NIL"
+	if len(params) > 0 {
+		var pairs []string
+		keys := make([]string, 0, len(params))
+		for k := range params {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			pairs = append(pairs, quoteIMAP(k)+" "+quoteIMAP(params[k]))
+		}
+		paramList = "(" + strings.Join(pairs, " ") + ")"
+	}
+	id := "NIL"
+	if cid := e.header.Get("Content-Id"); cid != "" {
+		id = quoteIMAP(cid)
+	}
+	encoding := e.header.Get("Content-Transfer-Encoding")
+	if encoding == "" {
+		encoding = "7bit"
+	}
+	disposition := "NIL"
+	if disp := e.header.Get("Content-Disposition"); disp != "" {
+		dispType, dispParams, _ := mime.ParseMediaType(disp)
+		if filename := dispParams["filename"]; filename != "" {
+			disposition = "(" + quoteIMAP(dispType) + ` ("filename" ` +
+				quoteIMAP(filename) + "))"
+		} else {
+			disposition = "(" + quoteIMAP(dispType) + " NIL)"
+		}
+	}
+	base := fmt.Sprintf("(%s %s %s %s NIL %s %d",
+		quoteIMAP(typ), quoteIMAP(subtype), paramList, id,
+		quoteIMAP(encoding), len(e.body))
+	if typ == "text" {
+		lines := strings.Count(e.body, "\n")
+		return base + fmt.Sprintf(" %d NIL %s NIL NIL)", lines, disposition)
+	}
+	return base + " NIL " + disposition + " NIL NIL)"
 }
 
 func parseUIDSet(s string) map[uint32]bool {

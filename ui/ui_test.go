@@ -47,7 +47,8 @@ func seedMessage(t *testing.T, a *app.App, accountID int64, uid uint32, subject,
 		Present: []mail.FlagState{{UID: uid, Seen: seen}},
 		New: []mail.Message{{
 			UID: uid, Subject: subject, FromName: "Alice", FromAddr: "alice@example.com",
-			DateUnixMilli: time.Now().UnixMilli(), Snippet: body, BodyText: body, Seen: seen,
+			DateUnixMilli: time.Now().UnixMilli(), Snippet: body, BodyText: body,
+			BodyFetched: true, Seen: seen,
 		}},
 	})
 	if err != nil {
@@ -157,5 +158,101 @@ func TestThreePaneMultiAccount(t *testing.T) {
 	}
 	if tt.HasText("QQ 邮件主题") || !tt.HasText("Gmail 邮件主题") {
 		t.Fatalf("single-account list wrong; texts: %v", tt.Texts())
+	}
+}
+
+// fakeFetcherSyncer serves bodies and attachment bytes on demand.
+type fakeFetcherSyncer struct{ fakeSyncer }
+
+func (fakeFetcherSyncer) FetchBody(ctx context.Context, s mail.Settings,
+	secret, folder string, uid uint32) (mail.BodyContent, []mail.Attachment, error) {
+	return mail.BodyContent{Text: "按需拉取的正文"}, nil, nil
+}
+
+func (fakeFetcherSyncer) FetchAttachment(ctx context.Context, s mail.Settings,
+	secret, folder string, uid uint32, partID, encoding string) ([]byte, error) {
+	return []byte("PDF-BYTES"), nil
+}
+
+// TestSearchAndAttachmentSave drives P2 UI: local full-text search with
+// filters, attachment download then save-copy entry.
+func TestSearchAndAttachmentSave(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	a, err := app.New(app.Options{DataDir: t.TempDir(), Tester: fakeTester{},
+		Syncer: fakeFetcherSyncer{}})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(a.Close)
+	account, err := a.Store.CreateAccount(mail.Settings{
+		Email: "user@example.com", ProviderKind: "manual",
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPSecurity: mail.SecurityTLS,
+		SMTPHost: "smtp.example.com", SMTPPort: 465, SMTPSecurity: mail.SecurityTLS,
+		AuthKind: mail.AuthPassword,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, err := a.Store.UpsertFolder(account.ID, mail.Folder{
+		Name: "INBOX", Delimiter: '/', Special: mail.SpecialInbox, Selectable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.Store.ApplyFolderSync(account.ID, folder.ID, mail.FolderSync{
+		Folder: folder.Folder, UIDValidity: 1, UIDNext: 3,
+		Present: []mail.FlagState{{UID: 1}, {UID: 2, Seen: true}},
+		New: []mail.Message{
+			{UID: 1, Subject: "发布计划确认", FromName: "产品团队",
+				FromAddr: "team@example.com", DateUnixMilli: time.Now().UnixMilli(),
+				BodyText: "本周五下午发版", BodyFetched: true, HasAttachments: true,
+				Attachments: []mail.Attachment{{PartID: "2", Filename: "清单.pdf",
+					MimeType: "application/pdf", Size: 9, Encoding: "base64"}}},
+			{UID: 2, Subject: "无关邮件", FromName: "Alice",
+				FromAddr: "alice@example.com", DateUnixMilli: time.Now().UnixMilli(),
+				BodyText: "nothing here", BodyFetched: true, Seen: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state := newUIState(a)
+	tt := gui.NewTester(state.view, 1240, 820)
+	tt.Frame()
+	state.search = "下午发版"
+	tt.Frame()
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("search click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("发布计划确认") || tt.HasText("无关邮件") {
+		t.Fatalf("search results wrong; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("全部"); err != nil { // attachment filter toggle
+		t.Fatalf("filter click: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("有附件 ✓") || !tt.HasText("发布计划确认") {
+		t.Fatalf("filtered results wrong; texts: %v", tt.Texts())
+	}
+
+	// Attachment card: download, then save copy appears.
+	if err := tt.Click("发布计划确认"); err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("清单.pdf") && !strings.Contains(strings.Join(tt.Texts(), " "), "清单.pdf") {
+		t.Fatalf("attachment card missing; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("下载"); err != nil {
+		t.Fatalf("download click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if err := tt.Click("保存副本"); err != nil {
+		t.Fatalf("save click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !strings.Contains(state.note, "已保存到") {
+		t.Fatalf("note = %q, want saved path", state.note)
 	}
 }

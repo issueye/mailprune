@@ -24,6 +24,8 @@ type Service struct {
 
 	// PollInterval is the IDLE fallback / watch restart cadence.
 	PollInterval time.Duration
+	// AttachmentsDir is the content-addressed attachment store root.
+	AttachmentsDir string
 
 	mu           sync.Mutex
 	statuses     map[int64]SyncStatus

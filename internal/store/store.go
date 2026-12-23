@@ -126,6 +126,41 @@ var migrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder_id, date_ms DESC);
 	CREATE INDEX IF NOT EXISTS idx_messages_account_date ON messages(account_id, date_ms DESC)`,
+	// v3: bodies, attachments, full-text index (P2). Bodies move out of
+	// messages.body_text (kept for compatibility, no longer written);
+	// existing bodies and the FTS index are backfilled here, attachment
+	// metadata from attachments_json is backfilled in Go after migration.
+	`CREATE TABLE IF NOT EXISTS message_bodies (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+		text_plain TEXT NOT NULL DEFAULT '',
+		remote_images INTEGER NOT NULL DEFAULT 0,
+		images_allowed INTEGER NOT NULL DEFAULT 0,
+		links_json TEXT NOT NULL DEFAULT '[]',
+		fetched_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE IF NOT EXISTS attachments (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		part_id TEXT NOT NULL DEFAULT '',
+		filename TEXT NOT NULL DEFAULT '',
+		mime_type TEXT NOT NULL DEFAULT '',
+		size INTEGER NOT NULL DEFAULT 0,
+		content_id TEXT NOT NULL DEFAULT '',
+		encoding TEXT NOT NULL DEFAULT '',
+		inline INTEGER NOT NULL DEFAULT 0,
+		sha256 TEXT NOT NULL DEFAULT '',
+		storage_path TEXT NOT NULL DEFAULT '',
+		downloaded_at INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(message_id, part_id, filename)
+	);
+	CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+	INSERT OR IGNORE INTO message_bodies (message_id, text_plain, remote_images, fetched_at)
+		SELECT id, body_text, remote_images, 0 FROM messages WHERE body_text != '';
+	CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+		subject, from_name, from_addr, body, tokenize='trigram');
+	INSERT INTO messages_fts (rowid, subject, from_name, from_addr, body)
+		SELECT m.id, m.subject, m.from_name, m.from_addr, COALESCE(b.text_plain, '')
+		FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -167,7 +202,7 @@ func (s *Store) Migrate() error {
 			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
 		}
 	}
-	return nil
+	return s.backfillAttachments()
 }
 
 // Close releases the database.

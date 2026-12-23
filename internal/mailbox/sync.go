@@ -140,6 +140,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	}
 	s.setStatus(accountID, SyncStatus{State: SyncOK, LastSyncAt: time.Now().UnixMilli()})
 	s.log.Info("Sync ok", map[string]any{"email": account.Settings.Email, "folders": len(result.Folders)})
+	// Progressive body fetch: envelope sync is already committed and
+	// reported ok; bodies backfill newest-first within this round.
+	s.backfillBodies(ctx, accountID)
 	return nil
 }
 
