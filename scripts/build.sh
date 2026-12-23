@@ -20,9 +20,10 @@ done
 for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
   os="${target%/*}"; arch="${target#*/}"
   out="dist/mailprune-${VERSION}-${os}-${arch}"
-  [ "$os" = "windows" ] && out="${out}.exe"
+  ldflags="$LDFLAGS"
+  if [ "$os" = "windows" ]; then out="${out}.exe"; ldflags="$LDFLAGS -H windowsgui"; fi
   echo "building ${out}"
-  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "$out" ./cmd/mail-desktop
+  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$out" ./cmd/mail-desktop
 done
 echo "done: dist/"
 ls -lh dist/

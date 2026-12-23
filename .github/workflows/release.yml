@@ -1,0 +1,32 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go test
+        run: go test ./... -count=1
+      - name: Build release binaries
+        run: bash scripts/build.sh "${GITHUB_REF_NAME#v}"
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum mailprune-* > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mailprune-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

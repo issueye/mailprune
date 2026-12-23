@@ -17,10 +17,11 @@ foreach ($arch in @("amd64","arm64")) {
 foreach ($target in @("windows/amd64","windows/arm64","darwin/amd64","darwin/arm64","linux/amd64","linux/arm64")) {
   $os, $arch = $target.Split("/")
   $out = "dist/mailprune-$Version-$os-$arch"
-  if ($os -eq "windows") { $out += ".exe" }
+  $flags = $Ldflags
+  if ($os -eq "windows") { $out += ".exe"; $flags = "$Ldflags -H windowsgui" }
   Write-Host "building $out"
   $env:CGO_ENABLED = "0"; $env:GOOS = $os; $env:GOARCH = $arch
-  go build -trimpath -ldflags $Ldflags -o $out ./cmd/mail-desktop
+  go build -trimpath -ldflags $flags -o $out ./cmd/mail-desktop
   if ($LASTEXITCODE -ne 0) { throw "build failed: $target" }
 }
 Write-Host "done: dist/"
