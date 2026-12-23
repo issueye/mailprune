@@ -53,15 +53,28 @@ func normalize(input AccountInput) (AccountInput, error) {
 	if !strings.Contains(input.Settings.Email, "@") {
 		return input, fmt.Errorf("邮箱地址不完整")
 	}
+	// Fill preset defaults field by field: the form sends hosts and ports
+	// explicitly but may leave security/auth empty, and coupling the fill
+	// to an empty host silently dropped STARTTLS for presets that need it.
 	if preset, ok := provider.PresetByKind(input.Settings.ProviderKind); ok {
 		def := preset.Settings(input.Settings.Email)
 		if input.Settings.IMAPHost == "" {
-			input.Settings.IMAPHost, input.Settings.IMAPPort, input.Settings.IMAPSecurity =
-				def.IMAPHost, def.IMAPPort, def.IMAPSecurity
+			input.Settings.IMAPHost = def.IMAPHost
+		}
+		if input.Settings.IMAPPort <= 0 {
+			input.Settings.IMAPPort = def.IMAPPort
+		}
+		if input.Settings.IMAPSecurity == "" {
+			input.Settings.IMAPSecurity = def.IMAPSecurity
 		}
 		if input.Settings.SMTPHost == "" {
-			input.Settings.SMTPHost, input.Settings.SMTPPort, input.Settings.SMTPSecurity =
-				def.SMTPHost, def.SMTPPort, def.SMTPSecurity
+			input.Settings.SMTPHost = def.SMTPHost
+		}
+		if input.Settings.SMTPPort <= 0 {
+			input.Settings.SMTPPort = def.SMTPPort
+		}
+		if input.Settings.SMTPSecurity == "" {
+			input.Settings.SMTPSecurity = def.SMTPSecurity
 		}
 		if input.Settings.AuthKind == "" {
 			input.Settings.AuthKind = def.AuthKind

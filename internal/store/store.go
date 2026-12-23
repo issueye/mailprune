@@ -66,9 +66,12 @@ func OpenMemory(box *secretbox.Box) (*Store, error) {
 	return s, nil
 }
 
-// Migrate creates the schema. Idempotent.
-func (s *Store) Migrate() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS accounts (
+// migrations is the versioned schema history. Index i upgrades the
+// database from user_version i to i+1; never edit a shipped entry, only
+// append. Each step runs in its own transaction with the version bump.
+var migrations = []string{
+	// v1: accounts (P0).
+	`CREATE TABLE IF NOT EXISTS accounts (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		email TEXT NOT NULL UNIQUE,
 		display_name TEXT NOT NULL DEFAULT '',
@@ -84,9 +87,42 @@ func (s *Store) Migrate() error {
 		enabled INTEGER NOT NULL DEFAULT 1,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
-	)`)
+	)`,
+}
+
+// SchemaVersion returns the database user_version after migration.
+func (s *Store) SchemaVersion() (int, error) {
+	var v int
+	err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	return v, err
+}
+
+// Migrate applies pending schema migrations in order. Idempotent; a
+// database from a newer build is refused rather than silently mangled.
+func (s *Store) Migrate() error {
+	current, err := s.SchemaVersion()
 	if err != nil {
-		return fmt.Errorf("store: migrate: %w", err)
+		return fmt.Errorf("store: read schema version: %w", err)
+	}
+	if current > len(migrations) {
+		return fmt.Errorf("store: schema version %d is newer than this build supports (%d)", current, len(migrations))
+	}
+	for v := current; v < len(migrations); v++ {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+		}
+		if _, err := tx.Exec(migrations[v]); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+		}
 	}
 	return nil
 }

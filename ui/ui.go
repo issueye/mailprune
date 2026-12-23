@@ -37,8 +37,11 @@ type uiState struct {
 	showSecret    bool
 	imapHost      string
 	imapPort      string
+	imapSecurity  mail.Security
 	smtpHost      string
 	smtpPort      string
+	smtpSecurity  mail.Security
+	authKind      mail.AuthKind
 	busy          bool
 	formErr       string
 	formOK        string
@@ -77,8 +80,9 @@ func (s *uiState) applyPreset(name string) {
 	for _, p := range s.app.Mailbox.Presets() {
 		if p.Name == name {
 			s.appliedPreset = name
-			s.imapHost, s.imapPort = p.IMAPHost, strconv.Itoa(p.IMAPPort)
-			s.smtpHost, s.smtpPort = p.SMTPHost, strconv.Itoa(p.SMTPPort)
+			s.imapHost, s.imapPort, s.imapSecurity = p.IMAPHost, strconv.Itoa(p.IMAPPort), p.IMAPSecurity
+			s.smtpHost, s.smtpPort, s.smtpSecurity = p.SMTPHost, strconv.Itoa(p.SMTPPort), p.SMTPSecurity
+			s.authKind = p.AuthKind
 			return
 		}
 	}
@@ -91,11 +95,10 @@ func (s *uiState) input() mailbox.AccountInput {
 	settings := mail.Settings{
 		Email: strings.TrimSpace(s.email), DisplayName: strings.TrimSpace(s.displayName),
 		ProviderKind: kind,
-		IMAPHost:     strings.TrimSpace(s.imapHost), IMAPPort: imapPort,
-		SMTPHost: strings.TrimSpace(s.smtpHost), SMTPPort: smtpPort,
+		IMAPHost:     strings.TrimSpace(s.imapHost), IMAPPort: imapPort, IMAPSecurity: s.imapSecurity,
+		SMTPHost: strings.TrimSpace(s.smtpHost), SMTPPort: smtpPort, SMTPSecurity: s.smtpSecurity,
+		AuthKind: s.authKind,
 	}
-	// Security/auth defaults come from the preset via mailbox normalization
-	// when hosts match; explicit hosts keep TLS defaults there too.
 	return mailbox.AccountInput{Settings: settings, Secret: s.secret}
 }
 

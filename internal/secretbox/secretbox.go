@@ -97,22 +97,18 @@ func (b *Box) Decrypt(encoded string) (string, error) {
 	return string(plain), nil
 }
 
-// Mask keeps the first 8 and last 4 characters of a secret, like
-// user_abcd1234…wxyz. Short secrets are hidden entirely: a mask that still shows
-// most of a five-character key is not a mask.
+// Mask reveals at most the first and last two characters, at a fixed
+// shape regardless of secret length: a 16-character authorization code
+// must not show 12 of its characters. Short secrets are hidden entirely.
 func Mask(secret string) string {
 	if secret == "" {
 		return ""
 	}
 	runes := []rune(secret)
-	switch {
-	case len(runes) <= 4:
+	if len(runes) <= 6 {
 		return "…"
-	case len(runes) <= 14:
-		return string(runes[:4]) + "…"
-	default:
-		return string(runes[:8]) + "…" + string(runes[len(runes)-4:])
 	}
+	return string(runes[:2]) + "…" + string(runes[len(runes)-2:])
 }
 
 // IsMask reports whether a value looks like the output of Mask. Update

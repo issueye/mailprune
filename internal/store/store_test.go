@@ -81,3 +81,41 @@ func TestAccountCRUDAndSecretMasking(t *testing.T) {
 		t.Fatalf("GetAccount after delete = %v, want ErrNotFound", err)
 	}
 }
+
+func TestSchemaVersionAndMigrationIdempotent(t *testing.T) {
+	s := newTestStore(t)
+	v, err := s.SchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != len(migrations) {
+		t.Fatalf("schema version = %d, want %d", v, len(migrations))
+	}
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if v2, _ := s.SchemaVersion(); v2 != v {
+		t.Fatalf("version changed on re-migrate: %d -> %d", v, v2)
+	}
+	// A database from a newer build is refused.
+	if _, err := s.db.Exec(`PRAGMA user_version = 999`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(); err == nil {
+		t.Fatal("Migrate should refuse a newer schema")
+	}
+}
+
+func TestMaskRevealsAtMostFourChars(t *testing.T) {
+	const code = "abcd1234efgh5678" // 16-char authorization code
+	mask := secretbox.Mask(code)
+	if mask != "ab…78" {
+		t.Fatalf("Mask(16-char) = %q, want ab…78", mask)
+	}
+	if secretbox.Mask("short") != "…" || secretbox.Mask("") != "" {
+		t.Fatalf("short mask = %q", secretbox.Mask("short"))
+	}
+	if !secretbox.IsMask(mask) {
+		t.Fatal("IsMask should recognise the mask")
+	}
+}

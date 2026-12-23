@@ -7,6 +7,7 @@ import (
 
 	"github.com/learningdog1/mailprune/internal/logging"
 	"github.com/learningdog1/mailprune/internal/mail"
+	"github.com/learningdog1/mailprune/internal/provider"
 	"github.com/learningdog1/mailprune/internal/secretbox"
 	"github.com/learningdog1/mailprune/internal/store"
 )
@@ -79,5 +80,43 @@ func TestAddAccountFailureDoesNotSave(t *testing.T) {
 	accounts, _ := svc.ListAccounts(context.Background())
 	if len(accounts) != 0 {
 		t.Fatalf("failed account was saved: %+v", accounts)
+	}
+}
+
+// TestNormalizeKeepsPresetStartTLS is the P0.1 regression: the form sends
+// hosts/ports explicitly with empty security; the preset's STARTTLS must
+// survive instead of defaulting to implicit TLS.
+func TestNormalizeKeepsPresetStartTLS(t *testing.T) {
+	for _, kind := range []string{"outlook", "icloud"} {
+		preset, _ := provider.PresetByKind(kind)
+		input, err := normalize(AccountInput{Settings: mail.Settings{
+			Email: "user@" + kind + ".example", ProviderKind: kind,
+			IMAPHost: preset.IMAPHost, IMAPPort: preset.IMAPPort,
+			SMTPHost: preset.SMTPHost, SMTPPort: preset.SMTPPort,
+			// Security and AuthKind left empty, as the P0 form sent them.
+		}, Secret: "x"})
+		if err != nil {
+			t.Fatalf("%s normalize: %v", kind, err)
+		}
+		if input.Settings.SMTPSecurity != mail.SecurityStartTLS {
+			t.Errorf("%s SMTPSecurity = %q, want starttls", kind, input.Settings.SMTPSecurity)
+		}
+		if input.Settings.IMAPSecurity != mail.SecurityTLS {
+			t.Errorf("%s IMAPSecurity = %q, want tls", kind, input.Settings.IMAPSecurity)
+		}
+		if input.Settings.AuthKind == "" {
+			t.Errorf("%s AuthKind not filled", kind)
+		}
+	}
+	// Explicit user choice wins over the preset.
+	input, err := normalize(AccountInput{Settings: mail.Settings{
+		Email: "user@outlook.example", ProviderKind: "outlook",
+		SMTPHost: "smtp.office365.com", SMTPPort: 465, SMTPSecurity: mail.SecurityTLS,
+	}, Secret: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Settings.SMTPSecurity != mail.SecurityTLS || input.Settings.SMTPPort != 465 {
+		t.Errorf("explicit settings overwritten: %+v", input.Settings)
 	}
 }
