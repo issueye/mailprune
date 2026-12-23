@@ -227,7 +227,10 @@ func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	pending, conflict := s.app.Mailbox.PendingOpCounts()
 	row := gui.Row(c).Key("pending-row").FillWidth().Padding(6, 8).Radius(6).
-		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("待同步")
+	if narrow {
+		row.Tooltip("待同步")
+	}
 	if s.showPending {
 		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
@@ -235,6 +238,11 @@ func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 	}
 	row.Children(func() {
 		icon(c, iconClock, 16, t.TextMuted)
+		if narrow && conflict > 0 {
+			railDot(c, true)
+		} else if narrow && pending > 0 {
+			railDot(c, false)
+		}
 		if !narrow {
 			label := gui.Text(c, "待同步").Grow(1).SingleLine()
 			if s.showPending {

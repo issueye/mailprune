@@ -46,6 +46,9 @@ type uiState struct {
 	// Draggable list pane width (P10), persisted to config.
 	listWidth      float32
 	listWidthSaved float32
+	// RailCollapsed is the manual icon-only left rail (P15),
+	// persisted to config; narrow windows collapse regardless.
+	railCollapsed bool
 	// Move-to dropdown choices (folder names), detail + bulk.
 	moveChoice     string
 	bulkMoveChoice string
@@ -163,6 +166,7 @@ func newUIState(a *app.App) *uiState {
 	}
 	s.listWidthSaved = s.listWidth
 	s.closeToTray = a.Cfg.Get().CloseToTrayEnabled()
+	s.railCollapsed = a.Cfg.Get().RailCollapsed
 	s.applyPreset("Gmail")
 	// New-mail alerts: system notification (unless quiet hours) plus an
 	// in-window banner and the unread badge, always.
@@ -228,6 +232,23 @@ func (s *uiState) persistListWidth() {
 	s.listWidthSaved = s.listWidth
 	w := int(s.listWidth + 0.5)
 	_ = s.app.Cfg.Update(func(snap *config.Snapshot) { snap.ListWidth = w })
+}
+
+// toggleRail flips the manual icon-only rail and persists it.
+func (s *uiState) toggleRail() {
+	s.railCollapsed = !s.railCollapsed
+	v := s.railCollapsed
+	_ = s.app.Cfg.Update(func(snap *config.Snapshot) { snap.RailCollapsed = v })
+}
+
+// railDot is the unread/conflict dot shown on collapsed rail icons.
+func railDot(c *gui.Context, danger bool) {
+	t := c.Theme()
+	color := t.Accent
+	if danger {
+		color = t.Danger
+	}
+	gui.Box(c).Size(7, 7).Radius(4).Background(color)
 }
 
 // scheduleRefresh coalesces background refresh requests onto the
@@ -650,7 +671,7 @@ func (s *uiState) view(c *gui.Context) {
 			return
 		}
 		gui.Row(c).Grow(1).FillWidth().Children(func() {
-			s.rail(c, narrow)
+			s.rail(c, narrow || s.railCollapsed)
 			if narrow && s.detailOpen && s.detail != nil {
 				s.detailPane(c, true)
 			} else if narrow {
@@ -750,6 +771,7 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 		s.outboxRow(c, narrow)
 		s.pendingRow(c, narrow)
 		gui.Spacer(c)
+		s.railToggle(c, narrow)
 		if !narrow {
 			gui.Column(c).Gap(2).Padding(8, 8, 0, 8).Children(func() {
 				gui.Row(c).Gap(6).AlignItems(gui.Center).Children(func() {
@@ -760,6 +782,33 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 			})
 		}
 	})
+}
+
+// railToggle is the collapse/expand button at the rail bottom.
+func (s *uiState) railToggle(c *gui.Context, narrow bool) {
+	t := c.Theme()
+	label, svg := "收缩左栏", iconRailClose
+	if s.railCollapsed {
+		label, svg = "展开左栏", iconRailOpen
+	}
+	row := gui.Row(c).Key("rail-toggle").FillWidth().Padding(6, 8).Radius(6).
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).
+		Label(label)
+	if narrow {
+		row.Tooltip(label)
+	}
+	if row.Hovered() {
+		row.Background(t.SurfaceHover)
+	}
+	row.Children(func() {
+		icon(c, svg, 16, t.TextMuted)
+		if !narrow {
+			gui.Text(c, label).FontSize(fontMeta).TextColor(t.TextMuted).Grow(1).SingleLine()
+		}
+	})
+	if row.Clicked() {
+		s.toggleRail()
+	}
 }
 
 func (s *uiState) syncStatusLine() string {
@@ -818,7 +867,10 @@ func avatar(c *gui.Context, label, color string, size float32) {
 func (s *uiState) accountCard(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	row := gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(8).Gap(8).
-		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("账号管理")
+	if narrow {
+		row.Tooltip("账号管理")
+	}
 	if row.Hovered() || s.accountModal {
 		row.Background(t.Surface)
 	}
@@ -1101,8 +1153,12 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 		selected = f.ID == s.selectedFold
 	}
 	key := fmt.Sprintf("folder-%d-%s", f.ID, f.Folder.Special)
+	label := folderLabel(f, s.viewAccountID == 0)
 	row := gui.Row(c).Key(key).FillWidth().Padding(6, 8).Radius(6).Gap(8).
-		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
+		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label(label)
+	if narrow {
+		row.Tooltip(label)
+	}
 	if selected {
 		row.Background(t.Background.Mix(t.Accent, selectedMix))
 	} else if row.Hovered() {
@@ -1114,8 +1170,11 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 			iconColor = t.Accent
 		}
 		icon(c, folderIcon(f), 16, iconColor)
+		if narrow && f.Unread > 0 {
+			railDot(c, false)
+		}
 		if !narrow {
-			label := gui.Text(c, folderLabel(f, s.viewAccountID == 0)).Grow(1).SingleLine()
+			label := gui.Text(c, label).Grow(1).SingleLine()
 			if selected {
 				label.Bold()
 			}

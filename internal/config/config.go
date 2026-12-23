@@ -29,6 +29,8 @@ type Snapshot struct {
 	// CloseToTray keeps the app running in the system tray when the
 	// window closes (P11). Pointer: absent means on.
 	CloseToTray *bool `json:"closeToTray,omitempty"`
+	// RailCollapsed shrinks the left rail to icons only (P15).
+	RailCollapsed bool `json:"railCollapsed,omitempty"`
 }
 
 // CloseToTrayEnabled reports the effective close-to-tray switch
@@ -92,6 +94,7 @@ func Open(path string) (*Store, error) {
 		if file.CloseToTray != nil {
 			s.snap.CloseToTray = file.CloseToTray
 		}
+		s.snap.RailCollapsed = file.RailCollapsed
 	case os.IsNotExist(err):
 		if err := s.write(); err != nil {
 			return nil, err
