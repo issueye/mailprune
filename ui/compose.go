@@ -31,6 +31,8 @@ func (s *uiState) openCompose(input mailbox.DraftInput) {
 		input.AccountID = s.defaultComposeAccount()
 	}
 	s.composeOpen = true
+	s.composeModal = true
+	s.cConfirmClose = false
 	s.cDraftID = input.ID
 	s.cAccountID = input.AccountID
 	s.cFromEmail = ""
@@ -257,9 +259,11 @@ func (s *uiState) doSend() {
 				s.cErr = err.Error()
 				return
 			}
-			// Panel closes and cSending stays taken until the next
+			// Modal closes and cSending stays taken until the next
 			// openCompose, so a late second click queues nothing.
 			s.composeOpen = false
+			s.composeModal = false
+			s.cConfirmClose = false
 			switch item.State {
 			case mailbox.OutboxSent:
 				s.note = "已发送"
@@ -316,99 +320,166 @@ func (s *uiState) pickAttachments() {
 	}()
 }
 
-// composePanel is the bottom expanding editor (docs/06).
-func (s *uiState) composePanel(c *gui.Context) {
+// requestCloseCompose handles every close path (button, backdrop,
+// Esc): unsaved edits get an in-modal confirmation instead of being
+// silently dropped or silently saved. Sending blocks closing.
+func (s *uiState) requestCloseCompose() {
+	if s.cSending {
+		s.composeModal = true // a send is in flight; stay open
+		return
+	}
+	if s.composeDirty() {
+		s.cConfirmClose = true
+		s.composeModal = true
+		return
+	}
+	s.closeCompose()
+}
+
+func (s *uiState) closeCompose() {
+	s.composeOpen = false
+	s.composeModal = false
+	s.cConfirmClose = false
+	s.refresh()
+}
+
+// composeModalView is the centered compose dialog (P12, docs/06):
+// reply/forward/draft editing all land here. Width caps at 820,
+// height follows the window so the body area stays tall; narrow
+// windows shrink instead of overflowing.
+func (s *uiState) composeModalView(c *gui.Context, width, height float32) {
+	if !s.composeOpen {
+		return
+	}
+	if !s.composeModal {
+		// Dismissed via backdrop/Esc: route through the same
+		// confirmation as the close button.
+		s.requestCloseCompose()
+		if !s.composeOpen {
+			return
+		}
+	}
 	t := c.Theme()
 	s.maybeAutosave()
-	gui.Column(c).FillWidth().Height(360).Padding(12, 16).Gap(8).
-		Background(t.Surface).Border(1, t.Border).Children(func() {
-		gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
-			gui.Text(c, "写邮件").FontSize(15).Bold().Grow(1)
-			if s.composeDirty() {
-				gui.Text(c, "未保存").FontSize(11).TextColor(t.TextMuted)
-			} else if s.cDraftID != 0 {
-				gui.Text(c, "草稿已保存").FontSize(11).TextColor(t.TextMuted)
-			}
-			if components.Button(c, "关闭", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
-				if s.cSending {
-					// A send is in flight; closing now could strand
-					// its result (or invite a second send).
-				} else {
-					if s.composeDirty() {
-						s.saveDraft(false)
-					}
-					s.composeOpen = false
-					s.refresh()
+	gui.Modal(c, &s.composeModal, func() {
+		panelW := float32(820)
+		if width > 0 && width-48 < panelW {
+			panelW = width - 48
+		}
+		if panelW < 300 {
+			panelW = 300
+		}
+		panelH := float32(720)
+		if height > 0 && height-64 < panelH {
+			panelH = height - 64
+		}
+		if panelH < 420 {
+			panelH = 420
+		}
+		gui.Column(c).Width(panelW).Height(panelH).Padding(18, 20).Radius(16).Gap(10).
+			Background(t.Surface).Border(1, t.Border).Children(func() {
+			gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
+				icon(c, iconPen, 16, t.Accent)
+				gui.Text(c, "写邮件").FontSize(16).Bold().Grow(1)
+				if s.composeDirty() {
+					gui.Text(c, "未保存").FontSize(11).TextColor(t.TextMuted)
+				} else if s.cDraftID != 0 {
+					gui.Text(c, "草稿已保存").FontSize(11).TextColor(t.TextMuted)
 				}
-			}
-		})
-		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
-			gui.Text(c, "发件人").Width(52)
-			emails := make([]string, 0, len(s.accounts))
-			for _, v := range s.accounts {
-				emails = append(emails, v.Account.Settings.Email)
-			}
-			sel := components.Select(c, &s.cFromEmail)
-			sel.Trigger.Label("发件人")
-			sel.Trigger.Children(func() { components.Text(c, s.cFromEmail).SingleLine() })
-			sel.Popup(func(panel gui.Element) {
-				for _, email := range emails {
-					item := sel.Item(email)
-					item.Children(func() { components.Text(c, email).SingleLine() })
+				if iconButton(c, iconX, "关闭", components.ButtonSecondary).
+					Disabled(s.cSending).Clicked() {
+					s.requestCloseCompose()
 				}
 			})
-		})
-		composeField(c, "收件人", &s.cTo, "a@example.com, b@example.com")
-		composeField(c, "抄送", &s.cCc, "")
-		composeField(c, "密送", &s.cBcc, "")
-		composeField(c, "主题", &s.cSubject, "")
-		gui.Row(c).FillWidth().Grow(1).Gap(8).Children(func() {
-			gui.Text(c, "正文").Width(52)
-			components.TextBox(c, &s.cBody, components.TextBoxOptions{Multiline: true}).
-				Grow(1).FillHeight()
-		})
-		if len(s.cAttachments) > 0 {
-			var total int64
-			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
-				for i, att := range s.cAttachments {
-					i, att := i, att
-					total += att.Size
-					gui.Row(c).Key(fmt.Sprintf("catt-%d", i)).Padding(4, 8).Radius(8).
-						Gap(6).Background(t.Background).AlignItems(gui.Center).Children(func() {
-						icon(c, iconClip, 13, t.TextMuted)
-						gui.Text(c, att.Filename+" · "+fmtSize(att.Size)).FontSize(12)
-						if iconButton(c, iconX, "移除附件", components.ButtonSecondary).Clicked() {
-							s.cAttachments = append(s.cAttachments[:i], s.cAttachments[i+1:]...)
+			if s.cConfirmClose {
+				gui.Column(c).FillWidth().Padding(10, 12).Radius(10).Gap(8).
+					Background(t.Background.Mix(t.Accent, 0.10)).
+					Border(1, t.Border).Children(func() {
+					gui.Text(c, "有未保存的修改，关闭前如何处理？").Bold()
+					gui.Text(c, "放弃只丢弃未保存的修改，已自动保存的草稿会保留。").
+						FontSize(12).TextColor(t.TextMuted)
+					gui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+						if components.Button(c, "保存草稿并关闭", components.ButtonPrimary).Clicked() {
+							s.saveDraft(false)
+							s.closeCompose()
+						}
+						if components.Button(c, "放弃修改", components.ButtonOutline).Clicked() {
+							s.closeCompose()
+						}
+						if components.Button(c, "继续编辑", components.ButtonSecondary).Clicked() {
+							s.cConfirmClose = false
 						}
 					})
+				})
+			}
+			gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
+				gui.Text(c, "发件人").Width(52)
+				emails := make([]string, 0, len(s.accounts))
+				for _, v := range s.accounts {
+					emails = append(emails, v.Account.Settings.Email)
 				}
-				gui.Text(c, "共 "+fmtSize(total)).FontSize(11).TextColor(t.TextMuted)
+				sel := components.Select(c, &s.cFromEmail)
+				sel.Trigger.Label("发件人")
+				sel.Trigger.Children(func() { components.Text(c, s.cFromEmail).SingleLine() })
+				sel.Popup(func(panel gui.Element) {
+					for _, email := range emails {
+						item := sel.Item(email)
+						item.Children(func() { components.Text(c, email).SingleLine() })
+					}
+				})
 			})
-		}
-		if s.cErr != "" {
-			gui.Text(c, s.cErr).FontSize(12).TextColor(t.Danger)
-		}
-		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
-			components.TextBox(c, &s.cAttachPath, components.TextBoxOptions{}).
-				Width(260).Placeholder("附件路径（或点选择）")
-			if components.Button(c, "添加附件", components.ButtonSecondary).Clicked() {
-				if strings.TrimSpace(s.cAttachPath) != "" {
-					s.addAttachmentPath(s.cAttachPath)
-				} else {
-					s.pickAttachments()
+			composeField(c, "收件人", &s.cTo, "a@example.com, b@example.com")
+			composeField(c, "抄送", &s.cCc, "")
+			composeField(c, "密送", &s.cBcc, "")
+			composeField(c, "主题", &s.cSubject, "")
+			gui.Row(c).FillWidth().Grow(1).Gap(8).Children(func() {
+				gui.Text(c, "正文").Width(52)
+				components.TextBox(c, &s.cBody, components.TextBoxOptions{Multiline: true}).
+					Grow(1).FillHeight()
+			})
+			if len(s.cAttachments) > 0 {
+				var total int64
+				gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Wrap().Children(func() {
+					for i, att := range s.cAttachments {
+						i, att := i, att
+						total += att.Size
+						gui.Row(c).Key(fmt.Sprintf("catt-%d", i)).Padding(4, 8).Radius(8).
+							Gap(6).Background(t.Background).AlignItems(gui.Center).Children(func() {
+							icon(c, iconClip, 13, t.TextMuted)
+							gui.Text(c, att.Filename+" · "+fmtSize(att.Size)).FontSize(12)
+							if iconButton(c, iconX, "移除附件", components.ButtonSecondary).Clicked() {
+								s.cAttachments = append(s.cAttachments[:i], s.cAttachments[i+1:]...)
+							}
+						})
+					}
+					gui.Text(c, "共 "+fmtSize(total)).FontSize(11).TextColor(t.TextMuted)
+				})
+			}
+			if s.cErr != "" {
+				gui.Text(c, s.cErr).FontSize(12).TextColor(t.Danger)
+			}
+			gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Wrap().Children(func() {
+				components.TextBox(c, &s.cAttachPath, components.TextBoxOptions{}).
+					Width(240).Placeholder("附件路径（或点选择）")
+				if components.Button(c, "添加附件", components.ButtonSecondary).Clicked() {
+					if strings.TrimSpace(s.cAttachPath) != "" {
+						s.addAttachmentPath(s.cAttachPath)
+					} else {
+						s.pickAttachments()
+					}
 				}
-			}
-			gui.Spacer(c)
-			if components.Button(c, "存草稿", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
-				s.saveDraft(true)
-			}
-			sendLabel := "发送"
-			if s.cSending {
-				sendLabel = "发送中…"
-			}
-			if components.Button(c, sendLabel, components.ButtonPrimary).Disabled(s.cSending).Clicked() {
-				s.sendCompose()
-			}
+				gui.Spacer(c)
+				if components.Button(c, "存草稿", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
+					s.saveDraft(true)
+				}
+				sendLabel := "发送"
+				if s.cSending {
+					sendLabel = "发送中…"
+				}
+				if components.Button(c, sendLabel, components.ButtonPrimary).Disabled(s.cSending).Clicked() {
+					s.sendCompose()
+				}
+			})
 		})
 	})
 }

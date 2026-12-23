@@ -92,8 +92,13 @@ type uiState struct {
 	moveTargets      []mailbox.Folder
 	moveTargetsFor   int64
 
-	// Compose panel + drafts/outbox (P3).
+	// Compose modal + drafts/outbox (P3, modal since P12).
+	// composeOpen is the editor session; composeModal is the gui.Modal
+	// visibility flag (backdrop/Esc flips it, which the view turns
+	// into a close request so unsaved edits get a confirmation).
 	composeOpen    bool
+	composeModal   bool
+	cConfirmClose  bool
 	cDraftID       int64
 	cAccountID     int64
 	cFromEmail     string
@@ -597,7 +602,7 @@ func (s *uiState) view(c *gui.Context) {
 	if s.presetName != s.appliedPreset {
 		s.applyPreset(s.presetName)
 	}
-	width, _ := c.Size()
+	width, height := c.Size()
 	narrow := width > 0 && width < 900
 
 	gui.Column(c).FillWidth().FillHeight().Background(t.Background).Children(func() {
@@ -663,9 +668,7 @@ func (s *uiState) view(c *gui.Context) {
 			}
 		})
 		s.accountModalView(c, width)
-		if s.composeOpen {
-			s.composePanel(c)
-		}
+		s.composeModalView(c, width, height)
 		if s.note != "" {
 			gui.Text(c, s.note).FontSize(11).TextColor(t.TextMuted).Padding(6, 14)
 		}
