@@ -136,7 +136,7 @@ func syncAndListLocal(t *testing.T, fx *sendFixture) map[string]store.Message {
 // lands the message via COPY + STORE \Deleted + EXPUNGE.
 func TestMoveCopyFallback(t *testing.T) {
 	fx := newSendFixture(t)
-	fx.imap.NoMove = true
+	fx.imap.SetNoMove(true)
 	fx.imap.AddFolder("Projects")
 	ctx := context.Background()
 	fx.imap.Append("INBOX", opsRaw("MoveMe"))

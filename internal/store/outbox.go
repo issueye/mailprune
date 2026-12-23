@@ -152,11 +152,17 @@ func (s *Store) DirtyDrafts(accountID int64) ([]Draft, error) {
 // MarkDraftSynced records the server copy and clears dirty, but only if
 // the draft has not been edited since the APPEND started (updated_at
 // guard), so a concurrent edit is never marked synced by mistake.
-func (s *Store) MarkDraftSynced(id int64, folder string, uid uint32, editedAt int64) error {
-	_, err := s.db.Exec(`UPDATE drafts SET remote_folder=?, remote_uid=?,
+// False means the draft was deleted while the APPEND was in flight;
+// the caller should remove the just-appended server copy.
+func (s *Store) MarkDraftSynced(id int64, folder string, uid uint32, editedAt int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE drafts SET remote_folder=?, remote_uid=?,
 		dirty=CASE WHEN updated_at=? THEN 0 ELSE 1 END WHERE id=?`,
 		folder, uid, editedAt, id)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // DeleteDraft removes a local draft.
@@ -220,10 +226,30 @@ func scanOutbox(row interface{ Scan(...any) error }) (OutboxItem, error) {
 	return item, err
 }
 
-// EnqueueOutbox inserts a queued message.
+// EnqueueOutbox inserts a queued message. For a draft-linked item it
+// is idempotent while a previous enqueue for the same draft is still
+// queued/sending: a double submit returns the existing item instead
+// of queueing a second copy.
 func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, error) {
+	// Check-and-insert in one transaction: concurrent double submits
+	// serialize on it instead of both passing the existence check.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return OutboxItem{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if item.DraftID != 0 {
+		existing, err := scanOutbox(tx.QueryRow(`SELECT `+outboxColumns+`
+			FROM outbox WHERE draft_id=? AND state IN ('queued', 'sending')
+			ORDER BY id LIMIT 1`, item.DraftID))
+		if err == nil {
+			return existing, tx.Commit()
+		} else if !errors.Is(err, ErrNotFound) {
+			return OutboxItem{}, err
+		}
+	}
 	now := time.Now().UnixMilli()
-	res, err := s.db.Exec(`INSERT INTO outbox
+	res, err := tx.Exec(`INSERT INTO outbox
 		(account_id, draft_id, message_id, subject, recipients, raw_send,
 		 raw_sent, state, attempts, last_error, next_retry_at, sent_appended,
 		 created_at, updated_at)
@@ -234,7 +260,12 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, error) {
 		return OutboxItem{}, fmt.Errorf("store: enqueue: %w", err)
 	}
 	id, _ := res.LastInsertId()
-	return s.GetOutbox(id)
+	created, err := scanOutbox(tx.QueryRow(
+		`SELECT `+outboxColumns+` FROM outbox WHERE id=?`, id))
+	if err != nil {
+		return OutboxItem{}, err
+	}
+	return created, tx.Commit()
 }
 
 // GetOutbox returns one item.
@@ -322,13 +353,44 @@ func (s *Store) ClaimOutbox(id int64) (bool, error) {
 	return n == 1, nil
 }
 
-// FinishOutbox records a processing outcome.
+// FinishOutbox records a processing outcome. Raw copies are retained
+// only while they are still needed: raw_send goes once delivery is
+// confirmed (state sent), raw_sent — the copy carrying Bcc — goes
+// once the Sent APPEND lands. Neither lingers after success.
 func (s *Store) FinishOutbox(id int64, state OutboxState, lastErr string,
 	nextRetryAt int64, appended bool) error {
 	_, err := s.db.Exec(`UPDATE outbox SET state=?, last_error=?,
-		next_retry_at=?, sent_appended=?, updated_at=? WHERE id=?`,
+		next_retry_at=?, sent_appended=?, updated_at=?,
+		raw_send=CASE WHEN ?='sent' THEN '' ELSE raw_send END,
+		raw_sent=CASE WHEN ? != 0 THEN '' ELSE raw_sent END
+		WHERE id=?`,
 		state, lastErr, nextRetryAt, boolToInt(appended),
-		time.Now().UnixMilli(), id)
+		time.Now().UnixMilli(), state, boolToInt(appended), id)
+	return err
+}
+
+// ClaimSentAppend claims the Sent APPEND for one sent item by pushing
+// its next_retry_at out by the lease; concurrent processors lose and
+// must not APPEND a second copy. The claim is due-gated, so a backed
+// -off item is not claimed early. A crash mid-APPEND retries after
+// the lease expires.
+func (s *Store) ClaimSentAppend(id int64, nowMs, leaseMs int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE outbox SET next_retry_at=?, updated_at=?
+		WHERE id=? AND state='sent' AND sent_appended=0 AND next_retry_at<=?`,
+		nowMs+leaseMs, nowMs, id, nowMs)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// PurgeSentRaw clears raw copies from rows that are fully done
+// (sent + appended), including rows finished by older builds.
+func (s *Store) PurgeSentRaw() error {
+	_, err := s.db.Exec(`UPDATE outbox SET raw_send='', raw_sent=''
+		WHERE state='sent' AND sent_appended=1
+		AND (length(raw_send) > 0 OR length(raw_sent) > 0)`)
 	return err
 }
 

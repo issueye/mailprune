@@ -186,11 +186,15 @@ func (s *Service) UpdateAccount(ctx context.Context, id int64, input AccountInpu
 	return s.store.UpdateAccount(id, normalized.Settings, normalized.Secret, enabled)
 }
 
-// DeleteAccount removes an account and its stored credential.
+// DeleteAccount removes an account, its stored credential, its FTS
+// entries (store-side) and its attachment files. Content-addressed
+// files another account or draft still references are kept.
 func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
+	candidates, _ := s.store.AccountAttachmentPaths(id)
 	if err := s.store.DeleteAccount(id); err != nil {
 		return err
 	}
+	s.pruneAttachmentFiles(candidates)
 	s.log.Info("Account deleted", map[string]any{"id": id})
 	return nil
 }

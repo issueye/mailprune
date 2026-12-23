@@ -134,7 +134,20 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 				"draft": draft.ID, "error": err.Error()})
 		}
 	}
-	return s.store.MarkDraftSynced(draft.ID, folder, uid, draft.UpdatedAt)
+	alive, err := s.store.MarkDraftSynced(draft.ID, folder, uid, draft.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		// The draft was deleted (or sent) while the APPEND was in
+		// flight: remove the copy just appended so no server-side
+		// draft is left behind.
+		if err := sender.DeleteMessage(ctx, account.Settings, secret, folder, uid); err != nil {
+			s.log.Warn("Orphan draft copy not deleted", map[string]any{
+				"draft": draft.ID, "error": err.Error()})
+		}
+	}
+	return nil
 }
 
 // SyncDirtyDrafts retries server sync for dirty drafts (called after a
@@ -260,6 +273,7 @@ func backoff(attempts int) time.Duration {
 // ProcessOutbox delivers every due item once. Safe to call repeatedly
 // and concurrently: ClaimOutbox is the duplicate-send guard.
 func (s *Service) ProcessOutbox(ctx context.Context) error {
+	_ = s.store.PurgeSentRaw()
 	items, err := s.store.DueOutbox(time.Now().UnixMilli())
 	if err != nil {
 		return err
@@ -273,28 +287,63 @@ func (s *Service) ProcessOutbox(ctx context.Context) error {
 	return nil
 }
 
+// sentAppendLease bounds one Sent APPEND claim; the provider timeout
+// is well inside it.
+const sentAppendLease = 2 * time.Minute
+
 func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
+	// Re-read: the due list may be stale (a concurrent pass may have
+	// sent or appended this item already). State decides everything.
+	fresh, err := s.store.GetOutbox(item.ID)
+	if err != nil {
+		return
+	}
+	item = fresh
+	switch item.State {
+	case store.OutboxQueued, store.OutboxFailed, store.OutboxSent:
+	default: // sending (claimed elsewhere) / uncertain (human only)
+		return
+	}
+	if item.State == store.OutboxSent && item.SentAppended {
+		_ = s.store.PurgeSentRaw()
+		return
+	}
+	// setupErr records a pre-delivery setup failure without ever
+	// downgrading a sent item to failed: a delivered message whose
+	// Sent APPEND is outstanding stays sent (append retry only) even
+	// when the account, credential or sender is currently broken.
+	setupErr := func(err error) {
+		if item.State == store.OutboxSent {
+			next := time.Now().Add(backoff(max(1, item.Attempts))).UnixMilli()
+			_ = s.store.FinishOutbox(item.ID, store.OutboxSent,
+				"已发送，但保存到已发送待重试："+err.Error(), next, false)
+			return
+		}
+		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed,
+			err.Error(), 0, item.SentAppended)
+	}
 	account, err := s.store.GetAccount(item.AccountID)
 	if err != nil {
-		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed,
-			"账号不存在", 0, item.SentAppended)
+		setupErr(fmt.Errorf("账号不存在"))
 		return
 	}
 	secret, err := s.credential(ctx, item.AccountID)
 	if err != nil {
-		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed, err.Error(), 0, item.SentAppended)
+		setupErr(err)
 		return
 	}
 	sender, err := s.sender()
 	if err != nil {
-		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed, err.Error(), 0, item.SentAppended)
+		setupErr(err)
 		return
 	}
 
 	if item.State == store.OutboxSent {
 		// Delivered already; only the Sent APPEND is outstanding.
 		// Never resend.
-		s.appendSent(ctx, sender, account, secret, item)
+		if s.appendSent(ctx, sender, account, secret, item) && item.DraftID != 0 {
+			_ = s.DeleteDraft(ctx, item.DraftID)
+		}
 		return
 	}
 
@@ -331,28 +380,35 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 	// cause a resend; APPEND failure retries the APPEND only.
 	_ = s.store.FinishOutbox(item.ID, store.OutboxSent, "", 0, false)
 	item.State = store.OutboxSent
-	s.appendSent(ctx, sender, account, secret, item)
-
-	if item.DraftID != 0 {
+	if s.appendSent(ctx, sender, account, secret, item) && item.DraftID != 0 {
 		_ = s.DeleteDraft(ctx, item.DraftID)
 	}
 	s.log.Info("Mail sent", map[string]any{
 		"email": account.Settings.Email, "subject": item.Subject})
 }
 
+// appendSent APPENDs the Sent copy under a claim, so concurrent
+// processors cannot each append one. It reports whether this call
+// held the claim (and therefore owns follow-up like draft deletion).
 func (s *Service) appendSent(ctx context.Context, sender provider.Sender,
-	account store.Account, secret string, item store.OutboxItem) {
+	account store.Account, secret string, item store.OutboxItem) bool {
+	claimed, err := s.store.ClaimSentAppend(item.ID,
+		time.Now().UnixMilli(), sentAppendLease.Milliseconds())
+	if err != nil || !claimed {
+		return false
+	}
 	folder := s.specialFolder(ctx, account, secret, mail.SpecialSent, "Sent")
 	if _, err := sender.Append(ctx, account.Settings, secret, folder,
 		[]string{`\Seen`}, item.RawSent); err != nil {
-		next := time.Now().Add(backoff(item.Attempts)).UnixMilli()
+		next := time.Now().Add(backoff(max(1, item.Attempts))).UnixMilli()
 		_ = s.store.FinishOutbox(item.ID, store.OutboxSent,
 			"已发送，但保存到已发送失败："+err.Error(), next, false)
 		s.log.Warn("Sent append failed", map[string]any{
 			"email": account.Settings.Email, "error": err.Error()})
-		return
+		return true
 	}
 	_ = s.store.FinishOutbox(item.ID, store.OutboxSent, "", 0, true)
+	return true
 }
 
 // Outbox lists pending items; accountID 0 is all accounts.

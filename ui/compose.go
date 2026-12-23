@@ -45,6 +45,9 @@ func (s *uiState) openCompose(input mailbox.DraftInput) {
 	s.cAttachPath, s.cErr = "", ""
 	s.cSnapshot = s.composeSnapshot()
 	s.cDirtySince = time.Time{}
+	s.cSending, s.cSaving = false, false
+	s.cSaveAgain, s.cSaveAnnounce, s.cSendAfterSave = false, false, false
+	s.cGen++
 }
 
 // openReply ensures the body is present (for quoting), then opens the
@@ -112,6 +115,9 @@ func (s *uiState) composeDirty() bool {
 // maybeAutosave saves the draft locally (and best-effort to Drafts)
 // after a few idle seconds of editing. Frame-driven: typing redraws.
 func (s *uiState) maybeAutosave() {
+	if s.cSending {
+		return // sending owns the panel; no draft may appear after it
+	}
 	if !s.composeDirty() {
 		s.cDirtySince = time.Time{}
 		return
@@ -127,25 +133,59 @@ func (s *uiState) maybeAutosave() {
 }
 
 func (s *uiState) saveDraft(announce bool) {
+	if s.cSending {
+		return
+	}
+	if s.cSaving {
+		// One save in flight: remember to save again once its draft
+		// ID lands, instead of creating a second draft with ID 0.
+		s.cSaveAgain = true
+		s.cSaveAnnounce = s.cSaveAnnounce || announce
+		return
+	}
+	s.cSaving = true
+	gen := s.cGen
 	input := s.composeInput()
 	s.cSnapshot = s.composeSnapshot()
 	s.cDirtySince = time.Time{}
 	s.runAsync(func() {
 		draft, err := s.app.Mailbox.SaveDraft(context.Background(), input)
 		apply := func() {
+			if gen != s.cGen {
+				return // panel reopened for another mail meanwhile
+			}
+			s.cSaving = false
 			if err != nil {
 				s.cErr = "草稿保存失败：" + err.Error()
+			} else {
+				s.cDraftID = draft.ID
+				if announce {
+					if draft.Dirty {
+						s.note = "草稿已存本地，联网后同步到草稿箱"
+					} else {
+						s.note = "草稿已保存并同步"
+					}
+				}
+				s.refresh()
+			}
+			if s.cSendAfterSave {
+				// Send was clicked mid-save: now the draft ID is
+				// known, so the send links (and later deletes) the
+				// one true draft instead of leaving a residual.
+				s.cSendAfterSave = false
+				s.cSaveAgain = false
+				s.doSend()
 				return
 			}
-			s.cDraftID = draft.ID
-			if announce {
-				if draft.Dirty {
-					s.note = "草稿已存本地，联网后同步到草稿箱"
-				} else {
-					s.note = "草稿已保存并同步"
+			if s.cSaveAgain {
+				again, announceAgain := s.cSaveAgain, s.cSaveAnnounce
+				s.cSaveAgain, s.cSaveAnnounce = false, false
+				if again && !s.cSending {
+					// Even if the panel closed meanwhile: the
+					// deferred save carries the latest edits.
+					s.saveDraft(announceAgain)
 				}
 			}
-			s.refresh()
 		}
 		if s.win != nil {
 			s.win.Update(apply)
@@ -155,7 +195,25 @@ func (s *uiState) saveDraft(announce bool) {
 	})
 }
 
+// sendCompose queues the mail exactly once: the busy guard is taken
+// synchronously on the first click (and the panel's buttons disable),
+// so a double-click cannot enqueue a second copy. If an autosave is
+// still in flight, the send waits for its draft ID.
 func (s *uiState) sendCompose() {
+	if s.cSending || !s.composeOpen {
+		return
+	}
+	s.cSending = true
+	s.cErr = ""
+	if s.cSaving {
+		s.cSendAfterSave = true
+		return
+	}
+	s.doSend()
+}
+
+func (s *uiState) doSend() {
+	gen := s.cGen
 	input := s.composeInput()
 	s.runAsync(func() {
 		item, err := s.app.Mailbox.QueueSend(context.Background(), input)
@@ -167,10 +225,16 @@ func (s *uiState) sendCompose() {
 			item, _ = s.app.Mailbox.OutboxItem(context.Background(), item.ID)
 		}
 		apply := func() {
+			if gen != s.cGen {
+				return
+			}
 			if err != nil {
+				s.cSending = false
 				s.cErr = err.Error()
 				return
 			}
+			// Panel closes and cSending stays taken until the next
+			// openCompose, so a late second click queues nothing.
 			s.composeOpen = false
 			switch item.State {
 			case store.OutboxSent:
@@ -241,12 +305,17 @@ func (s *uiState) composePanel(c *gui.Context) {
 			} else if s.cDraftID != 0 {
 				gui.Text(c, "草稿已保存").FontSize(11).TextColor(t.TextMuted)
 			}
-			if components.Button(c, "关闭", components.ButtonSecondary).Clicked() {
-				if s.composeDirty() {
-					s.saveDraft(false)
+			if components.Button(c, "关闭", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
+				if s.cSending {
+					// A send is in flight; closing now could strand
+					// its result (or invite a second send).
+				} else {
+					if s.composeDirty() {
+						s.saveDraft(false)
+					}
+					s.composeOpen = false
+					s.refresh()
 				}
-				s.composeOpen = false
-				s.refresh()
 			}
 		})
 		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
@@ -305,10 +374,14 @@ func (s *uiState) composePanel(c *gui.Context) {
 				}
 			}
 			gui.Spacer(c)
-			if components.Button(c, "存草稿", components.ButtonSecondary).Clicked() {
+			if components.Button(c, "存草稿", components.ButtonSecondary).Disabled(s.cSending).Clicked() {
 				s.saveDraft(true)
 			}
-			if components.Button(c, "发送", components.ButtonPrimary).Clicked() {
+			sendLabel := "发送"
+			if s.cSending {
+				sendLabel = "发送中…"
+			}
+			if components.Button(c, sendLabel, components.ButtonPrimary).Disabled(s.cSending).Clicked() {
 				s.sendCompose()
 			}
 		})

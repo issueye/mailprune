@@ -127,13 +127,16 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 		s.setStatus(accountID, SyncStatus{State: SyncFailed, LastSyncAt: prev.LastSyncAt, Err: err.Error()})
 		return err
 	}
+	candidates, _ := s.store.AccountAttachmentPaths(accountID)
 	result, err := s.syncer.Sync(ctx, account.Settings, secret, cursors)
 	if err != nil {
 		s.setStatus(accountID, SyncStatus{State: SyncFailed, LastSyncAt: prev.LastSyncAt, Err: err.Error()})
 		s.log.Warn("Sync failed", map[string]any{"email": account.Settings.Email, "error": err.Error()})
 		return err
 	}
+	keep := map[string]bool{}
 	for _, folderSync := range result.Folders {
+		keep[folderSync.Folder.Name] = true
 		folder, err := s.store.UpsertFolder(accountID, folderSync.Folder)
 		if err != nil {
 			s.setStatus(accountID, SyncStatus{State: SyncFailed, LastSyncAt: prev.LastSyncAt, Err: err.Error()})
@@ -144,6 +147,18 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 			return err
 		}
 	}
+	// Folders the server no longer lists (deleted/renamed) leave the
+	// local store too, ghosts and all. An empty LIST is treated as
+	// untrustworthy rather than as "delete everything".
+	if len(result.Folders) > 0 {
+		if err := s.store.PruneFolders(accountID, keep); err != nil {
+			s.setStatus(accountID, SyncStatus{State: SyncFailed, LastSyncAt: prev.LastSyncAt, Err: err.Error()})
+			return err
+		}
+	}
+	// Validity resets, vanished messages and pruned folders may have
+	// orphaned downloaded attachment files.
+	s.pruneAttachmentFiles(candidates)
 	s.setStatus(accountID, SyncStatus{State: SyncOK, LastSyncAt: time.Now().UnixMilli()})
 	s.notifyNewMail(account, cursors, result)
 	s.log.Info("Sync ok", map[string]any{"email": account.Settings.Email, "folders": len(result.Folders)})
@@ -187,6 +202,7 @@ func (s *Service) Start(ctx context.Context) {
 
 	// A previous process may have died mid-DATA: those items are
 	// uncertain, never auto-resent.
+	_ = s.store.PurgeSentRaw()
 	if n, err := s.store.RecoverSending(); err == nil && n > 0 {
 		s.log.Warn("Recovered interrupted sends as uncertain",
 			map[string]any{"count": n})

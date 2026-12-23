@@ -203,10 +203,11 @@ func (g *Generic) Append(ctx context.Context, settings mail.Settings, secret str
 	return uint32(data.UID), nil
 }
 
-// DeleteMessage implements Sender: UID STORE \Deleted, then expunge
-// (UID EXPUNGE when UIDPLUS is advertised, plain EXPUNGE otherwise —
-// plain expunge also removes other \Deleted mail in the folder, which
-// is the standard pre-UIDPLUS behavior).
+// DeleteMessage implements Sender: UID STORE \Deleted, then UID
+// EXPUNGE. Without UIDPLUS it refuses before marking anything: a bare
+// EXPUNGE would permanently remove every \Deleted message in the
+// folder, including other clients' mail. The copy stays on the server
+// and the caller surfaces the error.
 func (g *Generic) DeleteMessage(ctx context.Context, settings mail.Settings, secret string,
 	folder string, uid uint32) error {
 	client, s, err := g.dialIMAP(ctx, settings, secret, nil)
@@ -217,6 +218,9 @@ func (g *Generic) DeleteMessage(ctx context.Context, settings mail.Settings, sec
 	defer func() { _ = client.Close() }()
 	defer func() { _ = client.Logout().Wait() }()
 
+	if !client.Caps().Has(imap.CapUIDPlus) {
+		return fmt.Errorf("服务器不支持 UIDPLUS，拒绝裸 EXPUNGE 以免误删其他已删除邮件；%s 中的副本保留", folder)
+	}
 	if _, err := client.Select(folder, nil).Wait(); err != nil {
 		return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder, err)
 	}
@@ -227,11 +231,7 @@ func (g *Generic) DeleteMessage(ctx context.Context, settings mail.Settings, sec
 	if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
 		return fmt.Errorf("IMAP 标记删除失败: %w", err)
 	}
-	if client.Caps().Has(imap.CapUIDPlus) {
-		if err := client.UIDExpunge(uidSet).Close(); err != nil {
-			return fmt.Errorf("IMAP EXPUNGE 失败: %w", err)
-		}
-	} else if err := client.Expunge().Close(); err != nil {
+	if err := client.UIDExpunge(uidSet).Close(); err != nil {
 		return fmt.Errorf("IMAP EXPUNGE 失败: %w", err)
 	}
 	return nil

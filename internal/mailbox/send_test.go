@@ -222,7 +222,7 @@ func TestDraftSyncAppendAndReplace(t *testing.T) {
 func TestSendFailureBackoffAndManualRetry(t *testing.T) {
 	fx := newSendFixture(t)
 	ctx := context.Background()
-	fx.smtp.RejectRcpt = true
+	fx.smtp.SetRejectRcpt(true)
 	item, err := fx.svc.QueueSend(ctx, DraftInput{
 		AccountID: fx.account.ID, To: "alice@example.com",
 		Subject: "会失败", Body: "body",
@@ -246,7 +246,7 @@ func TestSendFailureBackoffAndManualRetry(t *testing.T) {
 	if again.Attempts != 1 || len(fx.smtp.Submissions()) != 0 {
 		t.Fatalf("resent before backoff due: %+v", again)
 	}
-	fx.smtp.RejectRcpt = false
+	fx.smtp.SetRejectRcpt(false)
 	if err := fx.svc.RetryOutbox(ctx, item.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestSendFailureBackoffAndManualRetry(t *testing.T) {
 func TestAmbiguousSendParksUncertain(t *testing.T) {
 	fx := newSendFixture(t)
 	ctx := context.Background()
-	fx.smtp.DropData = true
+	fx.smtp.SetDropData(true)
 	item, err := fx.svc.QueueSend(ctx, DraftInput{
 		AccountID: fx.account.ID, To: "alice@example.com",
 		Subject: "不确定", Body: "body",
@@ -279,7 +279,7 @@ func TestAmbiguousSendParksUncertain(t *testing.T) {
 	if parked.State != store.OutboxUncertain {
 		t.Fatalf("parked = %+v, want uncertain", parked)
 	}
-	fx.smtp.DropData = false
+	fx.smtp.SetDropData(false)
 	if err := fx.svc.ProcessOutbox(ctx); err != nil {
 		t.Fatal(err)
 	}

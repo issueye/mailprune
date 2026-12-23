@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"mime"
 	"net"
 	"strconv"
 	"strings"
@@ -139,6 +140,9 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	opts := &imapclient.Options{
 		TLSConfig:             g.tlsConfig(settings.IMAPHost),
 		UnilateralDataHandler: unilateral,
+		// Envelope subjects/names in legacy charsets (GBK etc.)
+		// decode to UTF-8 instead of staying encoded-words.
+		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
 	}
 	var client *imapclient.Client
 	if settings.IMAPSecurity == mail.SecurityStartTLS {

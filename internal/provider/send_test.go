@@ -73,14 +73,14 @@ func TestSendFailureStages(t *testing.T) {
 	ctx := context.Background()
 	raw := []byte("Subject: x\r\n\r\nbody\r\n")
 
-	smtpFake.RejectRcpt = true
+	smtpFake.SetRejectRcpt(true)
 	err := g.Send(ctx, settings, smtpFake.Pass, settings.Email,
 		[]string{"a@example.com"}, raw)
 	if err == nil || IsAmbiguousSend(err) {
 		t.Fatalf("rcpt failure err = %v, want non-ambiguous", err)
 	}
-	smtpFake.RejectRcpt = false
-	smtpFake.DropData = true
+	smtpFake.SetRejectRcpt(false)
+	smtpFake.SetDropData(true)
 	err = g.Send(ctx, settings, smtpFake.Pass, settings.Email,
 		[]string{"a@example.com"}, raw)
 	if err == nil || !IsAmbiguousSend(err) {

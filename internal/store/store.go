@@ -234,6 +234,31 @@ var migrations = []string{
 	// empty for OAuth accounts.
 	`ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE accounts ADD COLUMN oauth_refresh_encrypted TEXT NOT NULL DEFAULT ''`,
+	// v7: data-safety batch (P6).
+	// - body_version: bodies stored before charset transcoding and
+	//   BODYSTRUCTURE part numbering may be mojibake / misnumbered;
+	//   clearing fetched_at makes them refetch (progressively and on
+	//   open) while the old text stays readable until replaced.
+	// - attachments: one row per (message, part) — sync-time and
+	//   fetch-time metadata for the same part must not double-card.
+	// - messages_fts has no foreign keys: drop rows orphaned by past
+	//   account/folder deletions.
+	// - outbox rows already sent+appended keep no raw copies (the
+	//   Sent copy carries Bcc; it must not linger).
+	`ALTER TABLE message_bodies ADD COLUMN body_version INTEGER NOT NULL DEFAULT 0;
+	UPDATE message_bodies SET fetched_at=0 WHERE fetched_at != 0;
+	DELETE FROM attachments WHERE id IN (
+		SELECT id FROM (
+			SELECT id, ROW_NUMBER() OVER (
+				PARTITION BY message_id, part_id
+				ORDER BY (storage_path != '') DESC, id) AS rn
+			FROM attachments WHERE part_id != '')
+		WHERE rn > 1);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_message_part
+		ON attachments(message_id, part_id) WHERE part_id != '';
+	DELETE FROM messages_fts WHERE rowid NOT IN (SELECT id FROM messages);
+	UPDATE outbox SET raw_send='', raw_sent=''
+		WHERE state='sent' AND sent_appended=1`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -413,16 +438,30 @@ func (s *Store) Secret(id int64) (string, error) {
 	return s.box.Decrypt(encrypted)
 }
 
-// DeleteAccount removes the account row.
+// DeleteAccount removes the account and everything it owns. The FTS
+// index has no foreign keys, so its rows are deleted explicitly in the
+// same transaction; folders/messages/bodies/attachments/drafts/outbox
+// cascade. Attachment files are the caller's job (content-addressed
+// files may be shared with other accounts): collect
+// AccountAttachmentPaths first, then delete the unreferenced ones.
 func (s *Store) DeleteAccount(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM accounts WHERE id=?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
+		(SELECT id FROM messages WHERE account_id=?)`, id); err != nil {
+		return fmt.Errorf("store: delete account index: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func boolToInt(b bool) int {

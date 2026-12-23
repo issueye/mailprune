@@ -189,6 +189,35 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// UIDValidity change: the folder was recreated and UIDs now name
+	// different messages. Every stored row for the folder is stale —
+	// bodies, attachments and FTS included — and must go before the
+	// new envelopes land, or a new message would inherit the old
+	// message's body under the same UID. Queued ops against the old
+	// validity can never replay; park them as conflicts.
+	var storedValidity uint32
+	var folderName string
+	_ = tx.QueryRow(`SELECT name, uid_validity FROM folders WHERE id=?`,
+		folderID).Scan(&folderName, &storedValidity)
+	validityChanged := storedValidity != 0 && sync.UIDValidity != 0 &&
+		storedValidity != sync.UIDValidity
+	if validityChanged {
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
+			(SELECT id FROM messages WHERE folder_id=?)`, folderID); err != nil {
+			return fmt.Errorf("store: validity reset index: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM messages WHERE folder_id=?`, folderID); err != nil {
+			return fmt.Errorf("store: validity reset: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE pending_ops SET state='conflict',
+			last_error='文件夹已重建（UIDValidity 变化），本地操作无法对应到服务器邮件',
+			updated_at=? WHERE account_id=? AND folder_name=? AND state='pending'
+			AND uid_validity != 0 AND uid_validity != ?`,
+			time.Now().UnixMilli(), accountID, folderName, sync.UIDValidity); err != nil {
+			return fmt.Errorf("store: validity reset ops: %w", err)
+		}
+	}
+
 	// Offline write-back guard: unreplayed local operations win over
 	// server reconciliation. Pending flag ops override server flags;
 	// pending move/delete/archive/purge keep the message out of this
@@ -199,9 +228,7 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 	seenOverride := map[uint32]bool{}
 	flaggedOverride := map[uint32]bool{}
 	{
-		var folderName string
-		_ = tx.QueryRow(`SELECT name FROM folders WHERE id=?`, folderID).Scan(&folderName)
-		rows, err := tx.Query(`SELECT op, uid FROM pending_ops
+		rows, err := tx.Query(`SELECT op, uid, uid_validity FROM pending_ops
 			WHERE account_id=? AND folder_name=? ORDER BY id`, accountID, folderName)
 		if err != nil {
 			return err
@@ -209,9 +236,14 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		for rows.Next() {
 			var kind mail.OpKind
 			var uid uint32
-			if err := rows.Scan(&kind, &uid); err != nil {
+			var opValidity uint32
+			if err := rows.Scan(&kind, &uid, &opValidity); err != nil {
 				_ = rows.Close()
 				return err
+			}
+			if opValidity != 0 && sync.UIDValidity != 0 &&
+				opValidity != sync.UIDValidity {
+				continue // queued against a previous folder incarnation
 			}
 			switch kind {
 			case mail.OpMarkSeen:
@@ -296,14 +328,15 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		if m.BodyFetched {
 			links := []byte("[]")
 			if _, err := tx.Exec(`INSERT INTO message_bodies
-				(message_id, text_plain, remote_images, links_json, fetched_at)
-				VALUES (?, ?, ?, ?, ?)
+				(message_id, text_plain, remote_images, links_json, fetched_at, body_version)
+				VALUES (?, ?, ?, ?, ?, ?)
 				ON CONFLICT(message_id) DO UPDATE SET
 					text_plain=excluded.text_plain,
 					remote_images=excluded.remote_images,
-					links_json=excluded.links_json, fetched_at=excluded.fetched_at`,
+					links_json=excluded.links_json, fetched_at=excluded.fetched_at,
+					body_version=excluded.body_version`,
 				messageID, m.BodyText, boolToInt(m.RemoteImages), string(links),
-				time.Now().UnixMilli()); err != nil {
+				time.Now().UnixMilli(), currentBodyVersion); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(`UPDATE messages SET snippet=? WHERE id=?`,
@@ -354,9 +387,11 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		}
 	}
 
-	if _, err := tx.Exec(`UPDATE folders SET uid_validity=?, uid_next=?,
+	if _, err := tx.Exec(`UPDATE folders SET
+		uid_validity=CASE WHEN ? != 0 THEN ? ELSE uid_validity END, uid_next=?,
 		last_sync_at=?, sync_state='ok', sync_error='' WHERE id=?`,
-		sync.UIDValidity, sync.UIDNext, time.Now().UnixMilli(), folderID); err != nil {
+		sync.UIDValidity, sync.UIDValidity, sync.UIDNext,
+		time.Now().UnixMilli(), folderID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -366,7 +401,7 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 // LEFT JOIN message_bodies b ON b.message_id=m.id.
 const messageColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
 	m.uid, m.message_id, m.subject, m.from_name, m.from_addr, m.to_addrs,
-	m.cc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0),
+	m.cc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
 	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
 	COALESCE(b.links_json, '[]'), m.seen, m.flagged,
 	m.has_attachments, m.size`
@@ -375,12 +410,13 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	var m Message
 	var remote, allowed, seen, flagged, hasAtt int
 	var fetchedAt int64
+	var bodyVersion int
 	var links string
 	err := row.Scan(&m.ID, &m.AccountID, &m.AccountEmail, &m.FolderID, &m.FolderName,
 		&m.FolderSpecial, &m.Message.UID, &m.Message.MessageID, &m.Message.Subject,
 		&m.Message.FromName, &m.Message.FromAddr, &m.Message.ToAddrs,
 		&m.Message.CcAddrs, &m.Message.References, &m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText,
-		&fetchedAt, &remote, &allowed, &links, &seen, &flagged, &hasAtt,
+		&fetchedAt, &bodyVersion, &remote, &allowed, &links, &seen, &flagged, &hasAtt,
 		&m.Message.Size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Message{}, ErrNotFound
@@ -388,7 +424,7 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	m.Message.BodyFetched = fetchedAt != 0
+	m.Message.BodyFetched = fetchedAt != 0 && bodyVersion >= currentBodyVersion
 	m.Message.RemoteImages = remote != 0
 	m.Message.ImagesAllowed = allowed != 0
 	m.Message.Seen = seen != 0
@@ -477,4 +513,60 @@ func (s *Store) UnreadByAccount() (map[int64]int, error) {
 		out[id] = n
 	}
 	return out, rows.Err()
+}
+
+// PruneFolders deletes stored folders the server no longer lists
+// (deleted or renamed there), with their messages, bodies, attachment
+// rows and FTS entries, so neither the folder list nor the unified
+// view keeps ghosts. Queued ops against a pruned folder park as
+// conflicts. keep is the set of folder names from a complete,
+// successful LIST; callers must not prune on a partial result.
+func (s *Store) PruneFolders(accountID int64, keep map[string]bool) error {
+	rows, err := s.db.Query(`SELECT id, name FROM folders WHERE account_id=?`, accountID)
+	if err != nil {
+		return err
+	}
+	type staleFolder struct {
+		id   int64
+		name string
+	}
+	var stale []staleFolder
+	for rows.Next() {
+		var f staleFolder
+		if err := rows.Scan(&f.id, &f.name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !keep[f.name] {
+			stale = append(stale, f)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, f := range stale {
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
+			(SELECT id FROM messages WHERE folder_id=?)`, f.id); err != nil {
+			return fmt.Errorf("store: prune folder index: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE pending_ops SET state='conflict',
+			last_error='文件夹已在服务器删除或改名，本地操作无法回放', updated_at=?
+			WHERE account_id=? AND folder_name=? AND state='pending'`,
+			time.Now().UnixMilli(), accountID, f.name); err != nil {
+			return fmt.Errorf("store: prune folder ops: %w", err)
+		}
+		// Messages/bodies/attachments cascade from the folder row.
+		if _, err := tx.Exec(`DELETE FROM folders WHERE id=?`, f.id); err != nil {
+			return fmt.Errorf("store: prune folder: %w", err)
+		}
+	}
+	return tx.Commit()
 }

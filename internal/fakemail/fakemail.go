@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"math/big"
 	"mime"
 	"mime/multipart"
@@ -24,6 +25,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 var (
@@ -111,11 +116,18 @@ type IMAP struct {
 	OAuthToken string
 	// AuthUsed records the last auth mechanism ("LOGIN"/"XOAUTH2").
 	AuthUsed string
-	// NoMove drops the MOVE capability so clients exercise the
-	// COPY + STORE + EXPUNGE fallback.
-	NoMove   bool
-	tlsCfg   *tls.Config
-	startTLS bool
+	// Capability/failure switches, set via the Set* methods (safe
+	// while sessions are live): noMove drops MOVE so clients exercise
+	// the COPY fallback; noIdle drops IDLE (polling tests);
+	// noUIDPlus drops UIDPLUS (UID EXPUNGE refused, bare EXPUNGE must
+	// not be used); failCopy makes COPY fail with NO without touching
+	// either folder (MOVE unaffected).
+	noMove    bool
+	noIdle    bool
+	noUIDPlus bool
+	failCopy  bool
+	tlsCfg    *tls.Config
+	startTLS  bool
 
 	mu      sync.Mutex
 	folders map[string]*Folder
@@ -167,6 +179,10 @@ func (f *IMAP) addFolder(name string, uidValidity uint32) {
 func (f *IMAP) Append(folder, raw string, flags ...string) uint32 {
 	f.mu.Lock()
 	fld := f.folders[folder]
+	if fld == nil {
+		f.mu.Unlock()
+		return 0
+	}
 	uid := fld.uidNext()
 	fld.msgs = append(fld.msgs, Msg{UID: uid, Flags: flags, Raw: raw, Date: time.Now()})
 	f.mu.Unlock()
@@ -200,15 +216,97 @@ func (f *IMAP) SetFlags(folder string, uid uint32, flags ...string) {
 	}
 }
 
+// RenameFolder renames a folder server-side, keeping its messages and
+// UIDValidity (as a real RENAME does).
+func (f *IMAP) RenameFolder(oldName, newName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fld := f.folders[oldName]
+	if fld == nil {
+		return
+	}
+	delete(f.folders, oldName)
+	f.folders[newName] = fld
+	for i, name := range f.order {
+		if name == oldName {
+			f.order[i] = newName
+		}
+	}
+}
+
+// ResetFolder replaces a folder's contents and UIDValidity, as if the
+// folder was deleted and recreated: UIDs restart at 1, so the same UID
+// now names a different message.
+func (f *IMAP) ResetFolder(name string, uidValidity uint32, raws ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fld := &Folder{uidValidity: uidValidity}
+	for _, raw := range raws {
+		fld.msgs = append(fld.msgs, Msg{UID: fld.uidNext(), Raw: raw, Date: time.Now()})
+	}
+	if f.folders[name] == nil {
+		f.order = append(f.order, name)
+	}
+	f.folders[name] = fld
+}
+
 func (f *IMAP) HostPort() (string, int) {
 	host, port, _ := net.SplitHostPort(f.addr)
 	p, _ := strconv.Atoi(port)
 	return host, p
 }
 
+// SetNoMove drops/restores the MOVE capability.
+func (f *IMAP) SetNoMove(v bool) { f.mu.Lock(); f.noMove = v; f.mu.Unlock() }
+
+// SetNoIdle drops/restores the IDLE capability.
+func (f *IMAP) SetNoIdle(v bool) { f.mu.Lock(); f.noIdle = v; f.mu.Unlock() }
+
+// SetNoUIDPlus drops/restores the UIDPLUS capability.
+func (f *IMAP) SetNoUIDPlus(v bool) {
+	f.mu.Lock()
+	f.noUIDPlus = v
+	f.mu.Unlock()
+}
+
+// SetFailCopy toggles COPY failure injection.
+func (f *IMAP) SetFailCopy(v bool) { f.mu.Lock(); f.failCopy = v; f.mu.Unlock() }
+
+func (f *IMAP) switchValue(get func(*IMAP) bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return get(f)
+}
+
 var specialAttrs = map[string]string{
 	"Sent": `\Sent`, "Drafts": `\Drafts`, "Trash": `\Trash`, "Junk": `\Junk`,
 	"Archive": `\Archive`,
+}
+
+// caps renders the capability list for the connection state. Before
+// STARTTLS a starttls server advertises STARTTLS + LOGINDISABLED (and
+// no AUTH), like a real server; after the upgrade both disappear.
+func (f *IMAP) caps(tlsDone bool) string {
+	f.mu.Lock()
+	noIdle, noUIDPlus, noMove := f.noIdle, f.noUIDPlus, f.noMove
+	f.mu.Unlock()
+	caps := []string{"IMAP4rev1"}
+	if !noIdle {
+		caps = append(caps, "IDLE")
+	}
+	if !noUIDPlus {
+		caps = append(caps, "UIDPLUS")
+	}
+	if !noMove {
+		caps = append(caps, "MOVE")
+	}
+	caps = append(caps, "ID")
+	if f.startTLS && !tlsDone {
+		caps = append(caps, "STARTTLS", "LOGINDISABLED")
+	} else {
+		caps = append(caps, "AUTH=XOAUTH2")
+	}
+	return strings.Join(caps, " ")
 }
 
 func (f *IMAP) serve(conn net.Conn) {
@@ -219,11 +317,9 @@ func (f *IMAP) serve(conn net.Conn) {
 		_, _ = fmt.Fprintf(w, format+"\r\n", args...)
 		_ = w.Flush()
 	}
-	caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID AUTH=XOAUTH2"
-	if f.NoMove {
-		caps = "IMAP4rev1 IDLE UIDPLUS ID AUTH=XOAUTH2"
-	}
-	send("* OK [CAPABILITY %s] fake ready", caps)
+	tlsDone := !f.startTLS
+	authed := false
+	send("* OK [CAPABILITY %s] fake ready", f.caps(tlsDone))
 	selected := ""
 	for {
 		line, err := r.ReadString('\n')
@@ -240,18 +336,31 @@ func (f *IMAP) serve(conn net.Conn) {
 		if len(parts) == 3 {
 			rest = parts[2]
 		}
+		// State gates, as a real server enforces them: no LOGIN or
+		// AUTHENTICATE before STARTTLS (LOGINDISABLED), and nothing
+		// mailbox-shaped before authentication.
+		switch verb {
+		case "CAPABILITY", "STARTTLS", "LOGIN", "AUTHENTICATE", "ID",
+			"NOOP", "LOGOUT":
+		default:
+			if !authed {
+				send("%s NO not authenticated", tag)
+				continue
+			}
+		}
+		if (verb == "LOGIN" || verb == "AUTHENTICATE") && !tlsDone {
+			send("%s NO [PRIVACYREQUIRED] STARTTLS required first", tag)
+			continue
+		}
 		switch verb {
 		case "CAPABILITY":
-			caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID AUTH=XOAUTH2"
-			if f.NoMove {
-				caps = "IMAP4rev1 IDLE UIDPLUS ID AUTH=XOAUTH2"
-			}
-			if f.startTLS {
-				caps += " STARTTLS LOGINDISABLED"
-			}
-			send("* CAPABILITY %s", caps)
+			send("* CAPABILITY %s", f.caps(tlsDone))
 			send("%s OK capability done", tag)
 		case "STARTTLS":
+			if tlsDone {
+				send("%s BAD TLS already active", tag)
+				continue
+			}
 			send("%s OK begin TLS", tag)
 			tlsConn := tls.Server(conn, f.tlsCfg)
 			if err := tlsConn.Handshake(); err != nil {
@@ -260,6 +369,7 @@ func (f *IMAP) serve(conn net.Conn) {
 			conn = tlsConn
 			r = bufio.NewReader(conn)
 			w = bufio.NewWriter(conn)
+			tlsDone = true
 		case "AUTHENTICATE":
 			// AUTHENTICATE XOAUTH2 [initial-response]
 			fields := strings.Fields(rest)
@@ -286,6 +396,7 @@ func (f *IMAP) serve(conn net.Conn) {
 				string(raw) == "user="+f.User+"\x01auth=Bearer "+f.OAuthToken+"\x01\x01"
 			f.mu.Unlock()
 			if ok {
+				authed = true
 				send("%s OK authenticate done", tag)
 			} else {
 				send("+ eyJzdGF0dXMiOiI0MDEifQ==")
@@ -298,6 +409,7 @@ func (f *IMAP) serve(conn net.Conn) {
 			f.AuthUsed = "LOGIN"
 			f.mu.Unlock()
 			if user == f.User && pass == f.Pass {
+				authed = true
 				send("%s OK login done", tag)
 			} else {
 				send("%s NO [AUTHENTICATIONFAILED] bad credentials", tag)
@@ -342,7 +454,11 @@ func (f *IMAP) serve(conn net.Conn) {
 			case "SEARCH":
 				f.mu.Lock()
 				var uids []string
-				for _, m := range f.folders[selected].msgs {
+				var searchMsgs []Msg
+				if fld := f.folders[selected]; fld != nil {
+					searchMsgs = fld.msgs
+				}
+				for _, m := range searchMsgs {
 					uids = append(uids, strconv.Itoa(int(m.UID)))
 				}
 				f.mu.Unlock()
@@ -354,6 +470,10 @@ func (f *IMAP) serve(conn net.Conn) {
 			case "STORE":
 				f.serveStore(send, tag, selected, sub[1])
 			case "EXPUNGE":
+				if f.switchValue(func(f *IMAP) bool { return f.noUIDPlus }) {
+					send("%s BAD UID EXPUNGE requires UIDPLUS", tag)
+					continue
+				}
 				want := parseUIDSet(strings.TrimSpace(sub[1]))
 				f.serveExpunge(send, tag, selected, want)
 			case "MOVE":
@@ -377,6 +497,10 @@ func (f *IMAP) serve(conn net.Conn) {
 		case "COPY":
 			f.serveMoveCopy(send, tag, selected, rest, false)
 		case "IDLE":
+			if f.switchValue(func(f *IMAP) bool { return f.noIdle }) {
+				send("%s BAD IDLE not supported", tag)
+				continue
+			}
 			send("+ idling")
 			done := make(chan string, 1)
 			go func() {
@@ -388,7 +512,10 @@ func (f *IMAP) serve(conn net.Conn) {
 				select {
 				case <-f.idleCh:
 					f.mu.Lock()
-					n := len(f.folders[selected].msgs)
+					n := 0
+					if fld := f.folders[selected]; fld != nil {
+						n = len(fld.msgs)
+					}
 					f.mu.Unlock()
 					send("* %d EXISTS", n)
 				case <-done:
@@ -445,6 +572,10 @@ func (f *IMAP) SetUIDValidity(folder string, validity uint32) {
 
 // serveMoveCopy handles [UID] MOVE|COPY <set> <folder>.
 func (f *IMAP) serveMoveCopy(send func(string, ...any), tag, folder, rest string, move bool) {
+	if !move && f.switchValue(func(f *IMAP) bool { return f.failCopy }) {
+		send("%s NO copy failed (injected)", tag)
+		return
+	}
 	fields := splitQuoted(rest)
 	if len(fields) < 2 {
 		send("%s BAD move/copy syntax", tag)
@@ -559,6 +690,11 @@ func (f *IMAP) serveStore(send func(string, ...any), tag, folder, rest string) {
 	add := strings.Contains(rest, "+FLAGS")
 	del := strings.Contains(rest, "-FLAGS")
 	f.mu.Lock()
+	if f.folders[folder] == nil {
+		f.mu.Unlock()
+		send("%s NO no such mailbox", tag)
+		return
+	}
 	for i := range f.folders[folder].msgs {
 		m := &f.folders[folder].msgs[i]
 		if want != nil && !want[m.UID] {
@@ -599,6 +735,11 @@ func (f *IMAP) serveStore(send func(string, ...any), tag, folder, rest string) {
 func (f *IMAP) serveExpunge(send func(string, ...any), tag, folder string, want map[uint32]bool) {
 	f.mu.Lock()
 	fld := f.folders[folder]
+	if fld == nil {
+		f.mu.Unlock()
+		send("%s NO no such mailbox", tag)
+		return
+	}
 	kept := fld.msgs[:0]
 	var expunged []int
 	for i, m := range fld.msgs {
@@ -624,7 +765,10 @@ func (f *IMAP) serveExpunge(send func(string, ...any), tag, folder string, want 
 func (f *IMAP) FolderMsgs(folder string) []Msg {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]Msg(nil), f.folders[folder].msgs...)
+	if fld := f.folders[folder]; fld != nil {
+		return append([]Msg(nil), fld.msgs...)
+	}
+	return nil
 }
 
 // serveFetch answers "UID FETCH <set> (<items>)" (rest = "<set> (<items>)").
@@ -637,7 +781,10 @@ func (f *IMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder, re
 	}
 	want := parseUIDSet(setPart)
 	f.mu.Lock()
-	msgs := append([]Msg(nil), f.folders[folder].msgs...)
+	var msgs []Msg
+	if fld := f.folders[folder]; fld != nil {
+		msgs = append([]Msg(nil), fld.msgs...)
+	}
 	f.mu.Unlock()
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].UID < msgs[j].UID })
 	// Body section request, if any: BODY[] / BODY.PEEK[] / BODY.PEEK[2]...
@@ -906,6 +1053,35 @@ func unquoteIMAP(s string) string {
 	return s
 }
 
+// charsetReader converts a labelled charset to UTF-8 for header
+// decoding, mirroring what a real server does for ENVELOPE fields.
+func charsetReader(label string, input io.Reader) (io.Reader, error) {
+	enc, err := ianaindex.MIME.Encoding(label)
+	if enc == nil {
+		enc, err = htmlindex.Get(label)
+	}
+	if enc == nil || err != nil {
+		return nil, fmt.Errorf("unknown charset %q", label)
+	}
+	return enc.NewDecoder().Reader(input), nil
+}
+
+// GBKMessage builds a raw message whose subject (RFC 2047 encoded-word)
+// and body (base64) are GBK, as legacy Chinese mail still arrives.
+// Append it like any other raw message.
+func GBKMessage(from, subject, body string) string {
+	encode := func(text string) string {
+		raw, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte(text))
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+	return "From: " + from + "\r\nTo: user@example.com\r\n" +
+		"Subject: =?GBK?B?" + encode(subject) + "?=\r\n" +
+		"Date: Mon, 22 Dec 2026 08:00:00 +0800\r\n" +
+		"Message-Id: <gbk@example.com>\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=gbk\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" + encode(body) + "\r\n"
+}
+
 // envelopeOf builds an IMAP ENVELOPE from a raw message's headers.
 func envelopeOf(raw string) string {
 	msg, err := mail.ReadMessage(strings.NewReader(raw))
@@ -913,7 +1089,7 @@ func envelopeOf(raw string) string {
 		return `(NIL "" NIL NIL NIL NIL NIL NIL NIL NIL)`
 	}
 	h := msg.Header
-	dec := &mime.WordDecoder{}
+	dec := &mime.WordDecoder{CharsetReader: charsetReader}
 	decode := func(s string) string {
 		if out, err := dec.DecodeHeader(s); err == nil {
 			return out
@@ -965,10 +1141,11 @@ type SMTP struct {
 	AuthUsed string
 	// captured submissions, in order.
 	sent []Submission
-	// RejectRcpt makes RCPT fail with 550; DropData closes the
+	// rejectRcpt makes RCPT fail with 550; dropData closes the
 	// connection mid-DATA without a final reply (ambiguous outcome).
-	RejectRcpt bool
-	DropData   bool
+	// Set via SetRejectRcpt/SetDropData.
+	rejectRcpt bool
+	dropData   bool
 }
 
 type Submission struct {
@@ -1019,6 +1196,7 @@ func (f *SMTP) serve(conn net.Conn) {
 	}
 	send("220 fake ESMTP ready")
 	tlsDone := !f.startTLS
+	authed := false
 	var cur Submission
 	for {
 		line, err := r.ReadString('\n')
@@ -1037,6 +1215,10 @@ func (f *SMTP) serve(conn net.Conn) {
 			}
 			send("250 OK")
 		case "STARTTLS":
+			if tlsDone {
+				send("454 TLS already active")
+				continue
+			}
 			send("220 ready to start TLS")
 			tlsConn := tls.Server(conn, f.tlsCfg)
 			if err := tlsConn.Handshake(); err != nil {
@@ -1047,6 +1229,10 @@ func (f *SMTP) serve(conn net.Conn) {
 			w = bufio.NewWriter(conn)
 			tlsDone = true
 		case "AUTH":
+			if !tlsDone {
+				send("530 Must issue a STARTTLS command first")
+				continue
+			}
 			mech, initial, _ := strings.Cut(rest, " ")
 			mech = strings.ToUpper(mech)
 			f.mu.Lock()
@@ -1083,21 +1269,34 @@ func (f *SMTP) serve(conn net.Conn) {
 				ok = string(user) == f.User && string(pass) == f.Pass
 			}
 			if ok {
+				authed = true
 				send("235 authentication successful")
 			} else {
 				send("535 authentication failed")
 			}
 		case "MAIL":
+			if !authed {
+				send("530 Authentication required")
+				continue
+			}
 			cur = Submission{From: smtpAddr(rest)}
 			send("250 OK")
 		case "RCPT":
-			if f.RejectRcpt {
+			if !authed {
+				send("530 Authentication required")
+				continue
+			}
+			if f.switchValue(func(f *SMTP) bool { return f.rejectRcpt }) {
 				send("550 mailbox unavailable")
 				continue
 			}
 			cur.Rcpts = append(cur.Rcpts, smtpAddr(rest))
 			send("250 OK")
 		case "DATA":
+			if !authed {
+				send("530 Authentication required")
+				continue
+			}
 			send("354 end with <CR><LF>.<CR><LF>")
 			var body strings.Builder
 			for {
@@ -1110,7 +1309,7 @@ func (f *SMTP) serve(conn net.Conn) {
 				}
 				body.WriteString(strings.TrimPrefix(dataLine, "."))
 			}
-			if f.DropData {
+			if f.switchValue(func(f *SMTP) bool { return f.dropData }) {
 				// Vanish after the final dot: the client cannot know
 				// whether the message was accepted.
 				return
@@ -1139,6 +1338,26 @@ func smtpAddr(rest string) string {
 		}
 	}
 	return strings.TrimSpace(rest)
+}
+
+// SetRejectRcpt toggles RCPT failure injection.
+func (f *SMTP) SetRejectRcpt(v bool) {
+	f.mu.Lock()
+	f.rejectRcpt = v
+	f.mu.Unlock()
+}
+
+// SetDropData toggles mid-DATA connection drop injection.
+func (f *SMTP) SetDropData(v bool) {
+	f.mu.Lock()
+	f.dropData = v
+	f.mu.Unlock()
+}
+
+func (f *SMTP) switchValue(get func(*SMTP) bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return get(f)
 }
 
 // submissions returns captured SMTP submissions.

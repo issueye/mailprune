@@ -97,16 +97,20 @@ func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
 		return applied, selected, selectedValidity
 
 	case mail.OpPurge:
+		// Without UIDPLUS the only expunge is the bare EXPUNGE,
+		// which permanently removes every \Deleted message in the
+		// folder — including ones other clients marked. Refuse
+		// before marking anything; the mail stays put and the
+		// conflict tells the user why.
+		if !client.Caps().Has(imap.CapUIDPlus) {
+			return conflict("服务器不支持 UIDPLUS，拒绝裸 EXPUNGE 以免误删其他已删除邮件；邮件保留在 %s", op.Folder)
+		}
 		store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true,
 			Flags: []imap.Flag{imap.FlagDeleted}}
 		if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
 			return failed(fmt.Errorf("IMAP 标记删除失败: %w", err))
 		}
-		if client.Caps().Has(imap.CapUIDPlus) {
-			if err := client.UIDExpunge(uidSet).Close(); err != nil {
-				return failed(fmt.Errorf("IMAP EXPUNGE 失败: %w", err))
-			}
-		} else if err := client.Expunge().Close(); err != nil {
+		if err := client.UIDExpunge(uidSet).Close(); err != nil {
 			return failed(fmt.Errorf("IMAP EXPUNGE 失败: %w", err))
 		}
 		return applied, selected, selectedValidity
@@ -133,9 +137,10 @@ func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
 		if !exists {
 			return conflict("目标文件夹 %s 不存在", target)
 		}
-		// client.Move prefers the MOVE extension and falls back to
-		// COPY + STORE \Deleted + EXPUNGE when unadvertised.
-		if _, err := client.Move(uidSet, target).Wait(); err != nil {
+		if err := moveMessage(client, uidSet, target); err != nil {
+			if err == errNoSafeMove {
+				return conflict("服务器不支持 MOVE/UIDPLUS，无法安全移动到 %s（裸 EXPUNGE 会误删其他已删除邮件）；邮件保留在 %s", target, op.Folder)
+			}
 			return failed(fmt.Errorf("IMAP 移动到 %s 失败: %w", target, err))
 		}
 		return applied, selected, selectedValidity
@@ -167,4 +172,33 @@ func folderExists(client *imapclient.Client, name string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// errNoSafeMove means the server offers neither MOVE nor UIDPLUS, so
+// a move could only finish with a bare EXPUNGE.
+var errNoSafeMove = fmt.Errorf("provider: no safe move (MOVE/UIDPLUS unsupported)")
+
+// moveMessage moves one UID, sequentially. The library's Move fallback
+// pipelines COPY + STORE + EXPUNGE before the COPY result is known, so
+// a failed COPY would still delete the source; here each step waits
+// for the previous one, and the source is only marked \Deleted after
+// the COPY is confirmed. Without UIDPLUS the fallback is refused
+// outright rather than finishing with a bare EXPUNGE.
+func moveMessage(client *imapclient.Client, uidSet imap.UIDSet, target string) error {
+	if client.Caps().Has(imap.CapMove) {
+		_, err := client.Move(uidSet, target).Wait()
+		return err
+	}
+	if !client.Caps().Has(imap.CapUIDPlus) {
+		return errNoSafeMove
+	}
+	if _, err := client.Copy(uidSet, target).Wait(); err != nil {
+		return err // source untouched: nothing was marked or expunged
+	}
+	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true,
+		Flags: []imap.Flag{imap.FlagDeleted}}
+	if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
+		return err
+	}
+	return client.UIDExpunge(uidSet).Close()
 }

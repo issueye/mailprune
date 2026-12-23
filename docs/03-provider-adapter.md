@@ -35,7 +35,8 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
 
 - `Sender` 接口：`Send`（SMTP AUTH 协商 + MAIL/RCPT/DATA，错误带阶段，
   DATA 阶段失败标 ambiguous 供上层防重复）、`Append`（IMAP APPEND 返回
-  UID）、`DeleteMessage`（标记 \Deleted + EXPUNGE，UIDPLUS 时 UID EXPUNGE）。
+  UID）、`DeleteMessage`（标记 \Deleted + UID EXPUNGE；无 UIDPLUS 时拒绝裸
+  EXPUNGE，避免误删他人已删除邮件，副本保留并报错）。非 UTF-8 邮件（GBK/GB18030/Big5/windows-1252 等）经 x/text 转码为 UTF-8 落库与索引。
 - MIME 构建在 mailbox 层用 go-message（multipart、附件 base64、
   中文主题/文件名 RFC 2047/2231 编码）；发送副本不含 Bcc 头，
   已发送/草稿副本含 Bcc。

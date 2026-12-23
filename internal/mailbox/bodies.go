@@ -64,7 +64,13 @@ func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.Body
 	if err != nil {
 		return err
 	}
-	return s.store.SaveBody(ref.MessageID, body, attachments)
+	candidates, _ := s.store.MessageAttachmentPaths(ref.MessageID)
+	if err := s.store.SaveBody(ref.MessageID, body, attachments); err != nil {
+		return err
+	}
+	// Attachment rows reconciled away by the refetch may orphan files.
+	s.pruneAttachmentFiles(candidates)
+	return nil
 }
 
 // backfillBodies progressively fetches missing bodies after a sync
@@ -261,4 +267,23 @@ func SafeFilename(name string) string {
 // Search runs a local full-text search. accountID 0 is every account.
 func (s *Service) Search(ctx context.Context, query store.SearchQuery) ([]store.Message, error) {
 	return s.store.Search(query)
+}
+
+// pruneAttachmentFiles deletes candidate content-addressed files that
+// nothing references any more (another account's message or a draft
+// may share the same bytes; those files stay).
+func (s *Service) pruneAttachmentFiles(candidates []string) {
+	if s.AttachmentsDir == "" {
+		return
+	}
+	for _, relPath := range candidates {
+		if relPath == "" {
+			continue
+		}
+		referenced, err := s.store.AttachmentPathReferenced(relPath)
+		if err != nil || referenced {
+			continue
+		}
+		_ = os.Remove(s.attachmentPath(relPath))
+	}
 }

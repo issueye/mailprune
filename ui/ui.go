@@ -78,6 +78,17 @@ type uiState struct {
 	cErr           string
 	cSnapshot      string
 	cDirtySince    time.Time
+	// Send/save re-entrancy guards: cSending spans click → panel
+	// close (double-click cannot queue twice), cSaving spans one
+	// autosave round-trip so a second save waits for the draft ID
+	// instead of creating a duplicate draft. cGen invalidates
+	// in-flight applies when the panel is reopened for another mail.
+	cSending       bool
+	cSaving        bool
+	cSaveAgain     bool
+	cSaveAnnounce  bool
+	cSendAfterSave bool
+	cGen           int
 	drafts         []store.Draft
 	outbox         []store.OutboxItem
 	showOutbox     bool

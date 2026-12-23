@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"mime/quotedprintable"
 	"net/url"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message"
 	gomail "github.com/emersion/go-message/mail"
 
 	"github.com/learningdog1/mailprune/internal/mail"
@@ -199,10 +201,46 @@ func messageFromBuffer(buf *imapclient.FetchMessageBuffer, flags mail.FlagState)
 	return m
 }
 
-// attachmentsFromStructure walks BODYSTRUCTURE and records every part
-// that is an attachment (disposition attachment, or a named non-text
-// part), with its IMAP part path for later on-demand fetch. Inline
-// images keep their Content-ID.
+// isAttachmentPart is the single classification both attachment
+// sources share — BODYSTRUCTURE at sync time and the MIME tree at
+// body-fetch time — so the two never disagree and produce duplicate
+// cards. Inline images count even without a filename (a Content-ID
+// or a bare image part in multipart/related is still downloadable);
+// text/plain and text/html bodies never do unless explicitly attached.
+func isAttachmentPart(mediaType, disposition, filename, contentID string) bool {
+	mediaType = strings.ToLower(mediaType)
+	disposition = strings.ToLower(disposition)
+	if disposition == "attachment" {
+		return true
+	}
+	if mediaType == "text/plain" || mediaType == "text/html" {
+		return false
+	}
+	if disposition == "inline" || filename != "" || contentID != "" {
+		return true
+	}
+	// Any other non-text leaf (unnamed PDF, signature, embedded
+	// message…) is an attachment, never body text.
+	return !strings.HasPrefix(mediaType, "text/")
+}
+
+// decodeFilename turns an RFC 2047 encoded-word filename (as some
+// servers report it in BODYSTRUCTURE params) into UTF-8, matching the
+// name the MIME parser produces for the same part.
+func decodeFilename(name string) string {
+	if name == "" {
+		return ""
+	}
+	dec := &mime.WordDecoder{CharsetReader: charsetReader}
+	if out, err := dec.DecodeHeader(name); err == nil {
+		return out
+	}
+	return name
+}
+
+// attachmentsFromStructure walks BODYSTRUCTURE and records every
+// attachment part with its IMAP part path (e.g. "1.2") for later
+// on-demand fetch. Inline images keep their Content-ID.
 func attachmentsFromStructure(bs imap.BodyStructure) []mail.Attachment {
 	var out []mail.Attachment
 	bs.Walk(func(path []int, part imap.BodyStructure) bool {
@@ -216,10 +254,9 @@ func attachmentsFromStructure(bs imap.BodyStructure) []mail.Attachment {
 		if disp != nil {
 			disposition = strings.ToLower(disp.Value)
 		}
-		filename := single.Filename()
-		isAttachment := disposition == "attachment" ||
-			(filename != "" && !strings.HasPrefix(media, "text/"))
-		if !isAttachment {
+		filename := decodeFilename(single.Filename())
+		contentID := strings.Trim(single.ID, "<>")
+		if !isAttachmentPart(media, disposition, filename, contentID) {
 			return true
 		}
 		partID := "1"
@@ -230,18 +267,40 @@ func attachmentsFromStructure(bs imap.BodyStructure) []mail.Attachment {
 			}
 			partID = strings.Join(nums, ".")
 		}
+		if filename == "" {
+			filename = defaultPartFilename(media)
+		}
 		out = append(out, mail.Attachment{
 			PartID:    partID,
 			Filename:  filename,
 			MimeType:  media,
 			Size:      int64(single.Size),
-			ContentID: strings.Trim(single.ID, "<>"),
+			ContentID: contentID,
 			Encoding:  strings.ToLower(single.Encoding),
-			Inline:    disposition == "inline",
+			Inline:    disposition == "inline" || strings.HasPrefix(media, "image/"),
 		})
 		return true
 	})
 	return out
+}
+
+// defaultPartFilename names an unnamed part (typically an inline
+// image) so it can be shown and saved.
+func defaultPartFilename(mediaType string) string {
+	_, subtype, _ := strings.Cut(mediaType, "/")
+	subtype = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+			return r
+		}
+		return '-'
+	}, strings.ToLower(subtype))
+	if subtype == "" {
+		subtype = "bin"
+	}
+	if strings.HasPrefix(mediaType, "image/") {
+		return "inline." + subtype
+	}
+	return "attachment." + subtype
 }
 
 // fetchOne dials, selects the folder read-only and fetches one UID.
@@ -286,6 +345,11 @@ func (g *Generic) FetchBody(ctx context.Context, settings mail.Settings, secret 
 	}
 	m := mail.Message{}
 	parseBody(&m, raw)
+	if m.Attachments == nil {
+		// Non-nil empty: the fetched set is authoritative, so the
+		// store reconciles stale attachment rows away.
+		m.Attachments = []mail.Attachment{}
+	}
 	return mail.BodyContent{Text: m.BodyText, RemoteImages: m.RemoteImages,
 			Links: m.Links, References: m.References, CcAddrs: m.CcAddrs},
 		m.Attachments, nil
@@ -338,7 +402,12 @@ func decodePart(raw []byte, encoding string) ([]byte, error) {
 }
 
 // parseBody extracts plain text (HTML converted, remote images flagged,
-// never loaded) and attachment metadata from a raw message.
+// never loaded) and attachment metadata from a raw message. The MIME
+// tree is walked with IMAP part numbering — a multipart's children are
+// 1, 2, … and a nested multipart at path p numbers its children
+// p.1, p.2, … — so PartIDs match BODYSTRUCTURE exactly and attachment
+// downloads fetch the part the card names. (Counting flattened leaves
+// instead misnumbered every part after a nested multipart.)
 func parseBody(m *mail.Message, raw []byte) {
 	reader, err := gomail.CreateReader(bytes.NewReader(raw))
 	if err == nil {
@@ -351,7 +420,8 @@ func parseBody(m *mail.Message, raw []byte) {
 			m.CcAddrs = strings.Join(addrs, ", ")
 		}
 	}
-	if err != nil {
+	entity, err := message.Read(bytes.NewReader(raw))
+	if err != nil && entity == nil {
 		// Malformed MIME: keep whatever follows the header block.
 		if _, body, ok := strings.Cut(string(raw), "\r\n\r\n"); ok {
 			m.BodyText = strings.TrimSpace(body)
@@ -359,52 +429,59 @@ func parseBody(m *mail.Message, raw []byte) {
 		return
 	}
 	var textParts, htmlParts []string
-	leaf := 0
-	for {
-		part, err := reader.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			break
-		}
-		leaf++
-		switch header := part.Header.(type) {
-		case *gomail.InlineHeader:
-			contentType, _, _ := header.ContentType()
-			body, _ := io.ReadAll(io.LimitReader(part.Body, 2<<20))
-			switch {
-			case strings.HasPrefix(contentType, "text/plain"):
-				textParts = append(textParts, string(body))
-			case strings.HasPrefix(contentType, "text/html"):
-				htmlParts = append(htmlParts, string(body))
-			case strings.HasPrefix(contentType, "image/"):
-				// Inline image: record it so it can be downloaded and
-				// previewed; the HTML itself never loads it remotely.
-				m.Attachments = append(m.Attachments, mail.Attachment{
-					PartID:    strconv.Itoa(leaf),
-					Filename:  inlineFilename(header, contentType),
-					MimeType:  contentType,
-					Size:      int64(len(body)),
-					ContentID: strings.Trim(header.Get("Content-Id"), "<>"),
-					Encoding:  strings.ToLower(header.Get("Content-Transfer-Encoding")),
-					Inline:    true,
-				})
+	var walk func(e *message.Entity, path string)
+	walk = func(e *message.Entity, path string) {
+		if mr := e.MultipartReader(); mr != nil {
+			for i := 1; ; i++ {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				childPath := strconv.Itoa(i)
+				if path != "" {
+					childPath = path + "." + childPath
+				}
+				walk(part, childPath)
 			}
-		case *gomail.AttachmentHeader:
-			filename, _ := header.Filename()
-			contentType, _, _ := header.ContentType()
-			size, _ := io.Copy(io.Discard, part.Body)
+			return
+		}
+		// Leaf. The top-level single part is BODY[1] / BODY[TEXT].
+		partID := path
+		if partID == "" {
+			partID = "1"
+		}
+		contentType, typeParams, _ := e.Header.ContentType()
+		if contentType == "" {
+			contentType = "text/plain"
+		}
+		disposition, dispParams, _ := e.Header.ContentDisposition()
+		filename := decodeFilename(dispParams["filename"])
+		if filename == "" {
+			filename = decodeFilename(typeParams["name"])
+		}
+		contentID := strings.Trim(e.Header.Get("Content-Id"), "<>")
+		body, _ := io.ReadAll(io.LimitReader(e.Body, 32<<20))
+		switch {
+		case isAttachmentPart(contentType, disposition, filename, contentID):
+			if filename == "" {
+				filename = defaultPartFilename(contentType)
+			}
 			m.Attachments = append(m.Attachments, mail.Attachment{
-				PartID:    strconv.Itoa(leaf),
+				PartID:    partID,
 				Filename:  filename,
 				MimeType:  contentType,
-				Size:      size,
-				ContentID: strings.Trim(header.Get("Content-Id"), "<>"),
-				Encoding:  strings.ToLower(header.Get("Content-Transfer-Encoding")),
+				Size:      int64(len(body)),
+				ContentID: contentID,
+				Encoding:  strings.ToLower(e.Header.Get("Content-Transfer-Encoding")),
+				Inline:    disposition == "inline" || strings.HasPrefix(contentType, "image/"),
 			})
+		case strings.HasPrefix(contentType, "text/html"):
+			htmlParts = append(htmlParts, string(body))
+		default: // text/plain and any other inline text
+			textParts = append(textParts, string(body))
 		}
 	}
+	walk(entity, "")
 	m.HasAttachments = len(m.Attachments) > 0
 	if len(textParts) > 0 {
 		m.BodyText = strings.TrimSpace(strings.Join(textParts, "\n"))
@@ -417,21 +494,6 @@ func parseBody(m *mail.Message, raw []byte) {
 	if len(m.Links) == 0 && m.BodyText != "" {
 		m.Links = extractTextLinks(m.BodyText)
 	}
-}
-
-func inlineFilename(header *gomail.InlineHeader, contentType string) string {
-	if _, params, err := header.ContentDisposition(); err == nil {
-		if name := params["filename"]; name != "" {
-			return name
-		}
-	}
-	if _, params, err := header.ContentType(); err == nil {
-		if name := params["name"]; name != "" {
-			return name
-		}
-	}
-	ext := strings.TrimPrefix(contentType, "image/")
-	return "inline." + ext
 }
 
 var (
