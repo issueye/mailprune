@@ -628,6 +628,7 @@ func (s *uiState) view(c *gui.Context) {
 
 	gui.Column(c).FillWidth().FillHeight().Background(t.Background).Children(func() {
 		s.header(c)
+		hairline(c)
 		if s.notifyBanner != "" {
 			gui.Row(c).FillWidth().Padding(6, 16).Gap(8).AlignItems(gui.Center).
 				Background(t.Background.Mix(t.Accent, 0.07)).Children(func() {
@@ -672,6 +673,7 @@ func (s *uiState) view(c *gui.Context) {
 		}
 		gui.Row(c).Grow(1).FillWidth().Children(func() {
 			s.rail(c, narrow || s.railCollapsed)
+			vHairline(c)
 			if narrow && s.detailOpen && s.detail != nil {
 				s.detailPane(c, true)
 			} else if narrow {
@@ -707,7 +709,7 @@ func (s *uiState) header(c *gui.Context) {
 		s.win.ToggleMaximize()
 	}
 	row.Children(func() {
-		gui.Icon(c, logoSVG).Size(28, 28).Label("MailPrune")
+		gui.Image(c, logoBitmap).Size(28, 28).Radius(6).Label("MailPrune")
 		gui.Column(c).Gap(0).Children(func() {
 			gui.Text(c, "MailPrune").FontSize(fontBody).Bold()
 			gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(fontMeta).TextColor(t.TextMuted)
@@ -791,9 +793,9 @@ func (s *uiState) railToggle(c *gui.Context, narrow bool) {
 	if s.railCollapsed {
 		label, svg = "展开左栏", iconRailOpen
 	}
-	row := gui.Row(c).Key("rail-toggle").FillWidth().Padding(6, 8).Radius(6).
+	row := centerRailRow(gui.Row(c).Key("rail-toggle").FillWidth().Padding(6, 8).Radius(6).
 		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).
-		Label(label)
+		Label(label), narrow, 6)
 	if narrow {
 		row.Tooltip(label)
 	}
@@ -866,8 +868,8 @@ func avatar(c *gui.Context, label, color string, size float32) {
 // management modal (quick switching lives in its left column).
 func (s *uiState) accountCard(c *gui.Context, narrow bool) {
 	t := c.Theme()
-	row := gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(8).Gap(8).
-		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("账号管理")
+	row := centerRailRow(gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(8).Gap(8).
+		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("账号管理"), narrow, 8)
 	if narrow {
 		row.Tooltip("账号管理")
 	}
@@ -957,7 +959,7 @@ func (s *uiState) accountModalView(c *gui.Context, width float32) {
 			body.Children(func() {
 				s.accountModalList(c, stacked)
 				if !stacked {
-					gui.Box(c).Width(1).FillHeight().Background(t.Border)
+					vHairline(c)
 				}
 				s.accountModalDetail(c, stacked)
 			})
@@ -1154,8 +1156,8 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 	}
 	key := fmt.Sprintf("folder-%d-%s", f.ID, f.Folder.Special)
 	label := folderLabel(f, s.viewAccountID == 0)
-	row := gui.Row(c).Key(key).FillWidth().Padding(6, 8).Radius(6).Gap(8).
-		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label(label)
+	row := centerRailRow(gui.Row(c).Key(key).FillWidth().Padding(6, 8).Radius(6).Gap(8).
+		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label(label), narrow, 6)
 	if narrow {
 		row.Tooltip(label)
 	}

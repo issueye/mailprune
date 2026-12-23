@@ -226,8 +226,8 @@ func (s *uiState) moveDropdown(c *gui.Context, choice *string, folders []mailbox
 func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	pending, conflict := s.app.Mailbox.PendingOpCounts()
-	row := gui.Row(c).Key("pending-row").FillWidth().Padding(6, 8).Radius(6).
-		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("待同步")
+	row := centerRailRow(gui.Row(c).Key("pending-row").FillWidth().Padding(6, 8).Radius(6).
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("待同步"), narrow, 6)
 	if narrow {
 		row.Tooltip("待同步")
 	}

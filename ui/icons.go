@@ -7,9 +7,20 @@ import (
 	"github.com/learningdog1/mailprune/assets"
 )
 
-// logoSVG is the brand mark ("纸飞机叶", P14): colored fills, warm
-// paper background baked in, so it reads the same in light and dark.
-var logoSVG = gui.MustParseSVG(assets.LogoSVG)
+// logoBitmap is the brand mark ("纸飞机叶", P14) as a PNG: the
+// colored-fill SVG renders as a black block through mygo's icon
+// path on Windows (P16), so the header uses the raster logo —
+// same geometry source as the tray/window icons, warm paper
+// background baked in, reads the same in light and dark.
+var logoBitmap = mustBitmap(assets.Logo128PNG)
+
+func mustBitmap(data []byte) *gui.Bitmap {
+	bitmap, err := gui.DecodeBitmap(data)
+	if err != nil {
+		panic(err)
+	}
+	return bitmap
+}
 
 // Linear SVG icons (24x24, stroke=currentColor so they follow the
 // theme text color in light and dark). No emoji anywhere in the UI.

@@ -552,8 +552,8 @@ func (s *uiState) draftRows(c *gui.Context) {
 func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	pending := s.app.Mailbox.OutboxPending()
-	row := gui.Row(c).Key("outbox-row").FillWidth().Padding(6, 8).Radius(6).
-		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("发件箱")
+	row := centerRailRow(gui.Row(c).Key("outbox-row").FillWidth().Padding(6, 8).Radius(6).
+		Gap(8).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer).Label("发件箱"), narrow, 6)
 	if narrow {
 		row.Tooltip("发件箱")
 	}

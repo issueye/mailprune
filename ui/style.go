@@ -36,3 +36,19 @@ func hairline(c *gui.Context) {
 	t := c.Theme()
 	gui.Box(c).FillWidth().Height(1).Background(t.Border)
 }
+
+// vHairline is the vertical counterpart: 1px wide, full height.
+func vHairline(c *gui.Context) {
+	t := c.Theme()
+	gui.Box(c).Width(1).FillHeight().Background(t.Border)
+}
+
+// centerRailRow centers a collapsed-rail row's icon group in the
+// icon rail's width (P16): no horizontal padding, main-axis
+// centering, tighter gap so the unread dot hugs the icon.
+func centerRailRow(row gui.Element, narrow bool, vPad float32) gui.Element {
+	if narrow {
+		row.Justify(gui.Center).Padding(vPad, 0).Gap(4)
+	}
+	return row
+}
