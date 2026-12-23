@@ -27,6 +27,9 @@ type Preset struct {
 	// OAuth reports whether the preset supports OAuth2 login with a
 	// user-supplied client_id (endpoints live in oauth.go).
 	OAuth bool
+	// OAuthClientSecretRequired: the token endpoint also demands
+	// the desktop app's client_secret (not actually secret).
+	OAuthClientSecretRequired bool
 }
 
 // ManualKind is the bring-your-own-servers preset.
@@ -36,7 +39,7 @@ var presets = []Preset{
 	{Kind: "gmail", Name: "Gmail", Domains: []string{"gmail.com", "googlemail.com"},
 		IMAPHost: "imap.gmail.com", IMAPPort: 993, IMAPSecurity: mail.SecurityTLS,
 		SMTPHost: "smtp.gmail.com", SMTPPort: 465, SMTPSecurity: mail.SecurityTLS,
-		AuthKind: mail.AuthAppPassword, OAuth: true, SecretHint: "Google 应用专用密码（需先开启两步验证），或用下方 OAuth 登录"},
+		AuthKind: mail.AuthAppPassword, OAuth: true, OAuthClientSecretRequired: true, SecretHint: "Google 应用专用密码（需先开启两步验证），或用下方 OAuth 登录"},
 	{Kind: "outlook", Name: "Outlook", Domains: []string{"outlook.com", "hotmail.com", "live.com", "msn.com"},
 		IMAPHost: "outlook.office365.com", IMAPPort: 993, IMAPSecurity: mail.SecurityTLS,
 		SMTPHost: "smtp.office365.com", SMTPPort: 587, SMTPSecurity: mail.SecurityStartTLS,

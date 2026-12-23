@@ -45,7 +45,7 @@ func TestSpecialUseMapping(t *testing.T) {
 		{&imap.ListData{Mailbox: "项目/2026", Delim: '/'}, mail.SpecialNone},
 	}
 	for _, tc := range cases {
-		if got := specialUse(tc.data); got != tc.want {
+		if got, _ := specialUse(tc.data, ""); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.data.Mailbox, got, tc.want)
 		}
 	}

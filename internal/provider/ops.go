@@ -36,7 +36,7 @@ func (g *Generic) ApplyOps(ctx context.Context, settings mail.Settings, secret s
 	selected := ""
 	var selectedValidity uint32
 	for i, op := range ops {
-		outcomes[i], selected, selectedValidity = g.applyOp(client, op, selected, selectedValidity)
+		outcomes[i], selected, selectedValidity = g.applyOp(client, settings, op, selected, selectedValidity)
 	}
 	return outcomes, nil
 }
@@ -44,7 +44,7 @@ func (g *Generic) ApplyOps(ctx context.Context, settings mail.Settings, secret s
 // applyOp replays one operation, reusing the current selection when
 // the source folder matches. It returns the outcome plus the folder
 // now selected (a move's target check does not change selection).
-func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
+func (g *Generic) applyOp(client *imapclient.Client, settings mail.Settings, op mail.RemoteOp,
 	selected string, selectedValidity uint32) (mail.OpOutcome, string, uint32) {
 	conflict := func(format string, args ...any) (mail.OpOutcome, string, uint32) {
 		return mail.OpOutcome{Status: mail.OpConflict, Err: fmt.Sprintf(format, args...)},
@@ -58,7 +58,7 @@ func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
 	if selected != op.Folder {
 		sel, err := client.Select(op.Folder, nil).Wait()
 		if err != nil {
-			return conflict("源文件夹 %s 不存在或打不开：%v", op.Folder, err)
+			return conflict("%v", annotateSelectError(op.Folder, err))
 		}
 		selected, selectedValidity = op.Folder, sel.UIDValidity
 	}
@@ -118,7 +118,7 @@ func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
 	default: // move / delete / archive
 		target := op.TargetFolder
 		if target == "" && op.TargetSpecial != mail.SpecialNone {
-			resolved, err := resolveSpecial(client, op.TargetSpecial)
+			resolved, err := resolveSpecial(client, settings.ProviderKind, op.TargetSpecial)
 			if err != nil {
 				return failed(err)
 			}
@@ -147,16 +147,32 @@ func (g *Generic) applyOp(client *imapclient.Client, op mail.RemoteOp,
 	}
 }
 
-// resolveSpecial finds a special-use folder's server name via LIST.
-func resolveSpecial(client *imapclient.Client, special mail.SpecialUse) (string, error) {
-	listed, err := client.List("", "*", nil).Collect()
+// resolveSpecial finds a special-use folder's server name via LIST
+// (SPECIAL-USE requested, so localized names still map). Archive
+// falls back to the all-mail view: on label-based servers there is
+// no archive folder, and moving a message to all-mail is exactly
+// what archiving means there. The all-mail view itself is excluded
+// from sync, but it is a valid move target.
+func resolveSpecial(client *imapclient.Client, providerKind string, special mail.SpecialUse) (string, error) {
+	listed, err := listFolders(client)
 	if err != nil {
-		return "", fmt.Errorf("IMAP 文件夹列表失败: %w", err)
+		return "", err
 	}
+	allMail := ""
 	for _, data := range listed {
-		if specialUse(data) == special && !hasAttr(data, imap.MailboxAttrNoSelect) {
-			return data.Mailbox, nil
+		folder := classifyFolder(data, providerKind)
+		if !folder.Selectable {
+			continue
 		}
+		if folder.Special == special && !folder.Excluded {
+			return folder.Name, nil
+		}
+		if folder.Special == mail.SpecialAll {
+			allMail = folder.Name
+		}
+	}
+	if special == mail.SpecialArchive {
+		return allMail, nil
 	}
 	return "", nil
 }

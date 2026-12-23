@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -30,6 +31,34 @@ type Generic struct {
 // NewGeneric returns the generic adapter with a sane timeout.
 func NewGeneric() *Generic { return &Generic{Timeout: 30 * time.Second} }
 
+// ErrAuthFailed marks an IMAP/SMTP authentication rejection, so the
+// mailbox layer can tell a revoked OAuth access token (clear cache,
+// refresh, maybe re-authorize) from a network failure.
+var ErrAuthFailed = errors.New("provider: authentication failed")
+
+// IsAuthError reports whether err is an authentication rejection.
+func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrAuthFailed) {
+		return true
+	}
+	text := err.Error()
+	return strings.Contains(text, "登录失败") ||
+		strings.Contains(text, "AUTHENTICATIONFAILED") ||
+		strings.Contains(text, "535")
+}
+
+// annotateSelectError adds the ID-handshake hint to the cryptic
+// refusal some servers give when no ID command preceded SELECT.
+func annotateSelectError(folder string, err error) error {
+	if err != nil && strings.Contains(err.Error(), "Unsafe Login") {
+		return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w（该服务器要求客户端先发送 ID 握手；163/126 预设会自动发送，手动配置请确认服务器地址）", folder, err)
+	}
+	return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder, err)
+}
+
 func (g *Generic) timeout() time.Duration {
 	if g.Timeout <= 0 {
 		return 30 * time.Second
@@ -50,6 +79,9 @@ func (g *Generic) tlsConfig(host string) *tls.Config {
 	if cfg.MinVersion == 0 {
 		cfg.MinVersion = tls.VersionTLS12
 	}
+	// Certificate verification is never optional, whatever base
+	// config was injected.
+	cfg.InsecureSkipVerify = false
 	return cfg
 }
 
@@ -137,6 +169,14 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	if err != nil {
 		return nil, nil, fmt.Errorf("IMAP 连接失败: %w", err)
 	}
+	// Servers that demand an ID handshake get the response-filtering
+	// conn (see id.go); implicit TLS only, because a STARTTLS upgrade
+	// would push TLS bytes through the line filter.
+	var idFilter *idFilterConn
+	if needsIDHandshake(settings) && settings.IMAPSecurity != mail.SecurityStartTLS {
+		idFilter = &idFilterConn{Conn: s.conn}
+		s.conn = idFilter
+	}
 	opts := &imapclient.Options{
 		TLSConfig:             g.tlsConfig(settings.IMAPHost),
 		UnilateralDataHandler: unilateral,
@@ -167,13 +207,23 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	if err != nil {
 		_ = client.Close()
 		s.close()
-		return nil, nil, fmt.Errorf("IMAP 登录失败: %w", err)
+		return nil, nil, fmt.Errorf("IMAP 登录失败（%w）: %v", ErrAuthFailed, err)
 	}
-	// No ID handshake: go-imap v2 beta breaks the session parsing a
-	// list-form "* ID (...)" response (reproduced against the fake
-	// server in tests), and real servers answer in list form. Revisit
-	// when the library fixes it; servers that demand ID will surface
-	// their login error verbatim.
+	if needsIDHandshake(settings) {
+		if settings.IMAPSecurity == mail.SecurityStartTLS {
+			_ = client.Close()
+			s.close()
+			return nil, nil, fmt.Errorf("该服务器（163/126 等）要求 ID 握手，当前实现需配合隐式 TLS（993 端口）；请改用 TLS 安全模式")
+		}
+		if _, err := client.ID(&imap.IDData{Name: "MailPrune", Version: "1.0"}).Wait(); err != nil {
+			_ = client.Close()
+			s.close()
+			return nil, nil, fmt.Errorf("IMAP ID 握手失败（该服务器要求先发送客户端 ID 才能打开文件夹）: %w", err)
+		}
+		if idFilter != nil {
+			idFilter.finish()
+		}
+	}
 	return client, s, nil
 }
 
@@ -187,18 +237,13 @@ func (g *Generic) TestIMAP(ctx context.Context, settings mail.Settings, secret s
 	defer func() { _ = client.Close() }()
 	defer func() { _ = client.Logout().Wait() }()
 
-	listed, err := client.List("", "*", nil).Collect()
+	listed, err := listFolders(client)
 	if err != nil {
-		return nil, fmt.Errorf("IMAP 文件夹列表失败: %w", err)
+		return nil, err
 	}
 	folders := make([]mail.Folder, 0, len(listed))
 	for _, data := range listed {
-		folders = append(folders, mail.Folder{
-			Name:       data.Mailbox,
-			Delimiter:  data.Delim,
-			Special:    specialUse(data),
-			Selectable: !hasAttr(data, imap.MailboxAttrNoSelect),
-		})
+		folders = append(folders, classifyFolder(data, settings.ProviderKind))
 	}
 	return folders, nil
 }
@@ -239,43 +284,102 @@ func hasAttr(data *imap.ListData, attr imap.MailboxAttr) bool {
 	return false
 }
 
+// listFolders lists every folder, requesting SPECIAL-USE attributes
+// when the server advertises them: many servers only return role
+// attributes on request, and guessing roles from (localized) names
+// misclassifies them. A server that rejects the RETURN option
+// despite advertising it falls back to a plain LIST.
+func listFolders(client *imapclient.Client) ([]*imap.ListData, error) {
+	if client.Caps().Has(imap.CapSpecialUse) {
+		listed, err := client.List("", "*", &imap.ListOptions{ReturnSpecialUse: true}).Collect()
+		if err == nil {
+			return listed, nil
+		}
+	}
+	listed, err := client.List("", "*", nil).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("IMAP 文件夹列表失败: %w", err)
+	}
+	return listed, nil
+}
+
+// classifyFolder maps one LIST entry to the neutral folder model.
+func classifyFolder(data *imap.ListData, providerKind string) mail.Folder {
+	special, excluded := specialUse(data, providerKind)
+	return mail.Folder{
+		Name:       data.Mailbox,
+		Delimiter:  data.Delim,
+		Special:    special,
+		Selectable: !hasAttr(data, imap.MailboxAttrNoSelect),
+		Excluded:   excluded,
+	}
+}
+
 // specialUse maps a listed folder to its neutral role: SPECIAL-USE
-// attributes first, well-known names as the fallback for servers that
-// do not advertise them.
-func specialUse(data *imap.ListData) mail.SpecialUse {
+// attributes first (authoritative, localization-proof), well-known
+// names only as the fallback for servers that do not advertise
+// them. Virtual system views (\All, \Important, \Flagged) are
+// classified and marked excluded — they duplicate real folders.
+// All-mail is never the archive role; on label-based servers it is
+// only the archive *target* (see resolveSpecial).
+func specialUse(data *imap.ListData, providerKind string) (mail.SpecialUse, bool) {
 	for _, attr := range data.Attrs {
 		switch attr {
+		case imap.MailboxAttrAll:
+			return mail.SpecialAll, true
+		case imap.MailboxAttrImportant:
+			return mail.SpecialImportant, true
+		case imap.MailboxAttrFlagged:
+			return mail.SpecialFlagged, true
 		case imap.MailboxAttrSent:
-			return mail.SpecialSent
+			return mail.SpecialSent, false
 		case imap.MailboxAttrDrafts:
-			return mail.SpecialDrafts
+			return mail.SpecialDrafts, false
 		case imap.MailboxAttrTrash:
-			return mail.SpecialTrash
+			return mail.SpecialTrash, false
 		case imap.MailboxAttrJunk:
-			return mail.SpecialJunk
-		case imap.MailboxAttrArchive, imap.MailboxAttrAll:
-			return mail.SpecialArchive
+			return mail.SpecialJunk, false
+		case imap.MailboxAttrArchive:
+			return mail.SpecialArchive, false
 		}
 	}
 	name := strings.ToLower(data.Mailbox)
+	leaf := name
 	if data.Delim != 0 {
 		if idx := strings.LastIndex(name, string(data.Delim)); idx >= 0 {
-			name = name[idx+len(string(data.Delim)):]
+			leaf = name[idx+len(string(data.Delim)):]
 		}
 	}
-	switch name {
+	// Label-system folders live under a bracketed system prefix;
+	// their localized leaf names are system views, not user folders.
+	labelSystem := providerKind == "gmail" ||
+		strings.HasPrefix(name, "[gmail]/") ||
+		strings.HasPrefix(name, "[google mail]/")
+	switch leaf {
 	case "inbox":
-		return mail.SpecialInbox
-	case "sent", "sent messages", "sent items", "已发送", "已发送邮件":
-		return mail.SpecialSent
+		return mail.SpecialInbox, false
+	case "sent", "sent messages", "sent items", "已发送", "已发送邮件", "已发邮件":
+		return mail.SpecialSent, false
 	case "drafts", "draft", "草稿", "草稿箱":
-		return mail.SpecialDrafts
+		return mail.SpecialDrafts, false
 	case "trash", "deleted", "deleted messages", "deleted items", "垃圾箱", "已删除", "已删除邮件":
-		return mail.SpecialTrash
+		return mail.SpecialTrash, false
 	case "junk", "spam", "junk e-mail", "垃圾邮件":
-		return mail.SpecialJunk
-	case "archive", "archives", "all mail", "归档", "所有邮件":
-		return mail.SpecialArchive
+		return mail.SpecialJunk, false
+	case "archive", "archives", "归档":
+		return mail.SpecialArchive, false
+	case "all mail", "所有邮件", "全部邮件":
+		if labelSystem {
+			return mail.SpecialAll, true
+		}
+	case "important", "重要", "重要邮件":
+		if labelSystem {
+			return mail.SpecialImportant, true
+		}
+	case "starred", "已加星标", "星标邮件", "星标":
+		if labelSystem {
+			return mail.SpecialFlagged, true
+		}
 	}
-	return mail.SpecialNone
+	return mail.SpecialNone, false
 }

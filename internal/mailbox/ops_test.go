@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/learningdog1/mailprune/internal/mail"
 	"github.com/learningdog1/mailprune/internal/store"
@@ -16,6 +17,23 @@ func opsRaw(subject string) string {
 		"Content-Type: text/plain; charset=utf-8\r\n\r\nbody of " + subject + "\r\n"
 }
 
+// waitBackfill blocks until the background body backfill for the
+// fixture account finishes (it no longer runs inside SyncAccount).
+func waitBackfill(t *testing.T, fx *sendFixture) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		fx.svc.mu.Lock()
+		running := fx.svc.backfillRunning[fx.account.ID]
+		fx.svc.mu.Unlock()
+		if !running {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("body backfill did not finish")
+}
+
 // syncAndList syncs the fixture account and returns inbox messages by subject.
 func syncAndList(t *testing.T, fx *sendFixture) map[string]store.Message {
 	t.Helper()
@@ -23,6 +41,7 @@ func syncAndList(t *testing.T, fx *sendFixture) map[string]store.Message {
 	if err := fx.svc.SyncAccount(ctx, fx.account.ID); err != nil {
 		t.Fatalf("SyncAccount: %v", err)
 	}
+	waitBackfill(t, fx)
 	msgs, err := fx.svc.Messages(ctx, 0, 0, mail.SpecialInbox)
 	if err != nil {
 		t.Fatal(err)
@@ -121,6 +140,7 @@ func TestOfflineOpsReplayConsistent(t *testing.T) {
 
 func syncAndListLocal(t *testing.T, fx *sendFixture) map[string]store.Message {
 	t.Helper()
+	waitBackfill(t, fx)
 	msgs, err := fx.svc.Messages(context.Background(), 0, 0, mail.SpecialInbox)
 	if err != nil {
 		t.Fatal(err)

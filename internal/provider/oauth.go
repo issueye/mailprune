@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,6 +28,47 @@ type OAuthConfig struct {
 	Scopes   []string
 	// ExtraAuthParams ride on the authorize URL (e.g. offline access).
 	ExtraAuthParams map[string]string
+	// ClientSecretRequired: the token endpoint demands the desktop
+	// app's client_secret on exchange and refresh (Google installed
+	// apps: the "secret" is not actually secret, but it is required).
+	// Public-client providers (Microsoft) must not send one.
+	ClientSecretRequired bool
+}
+
+// OAuthCredentials is the user-registered desktop app identity.
+type OAuthCredentials struct {
+	ClientID     string
+	ClientSecret string
+}
+
+// TokenError is a token-endpoint rejection with its OAuth error code,
+// so callers can tell a dead refresh token (invalid_grant: the user
+// must re-authorize) from a transient network/5xx failure (retry).
+type TokenError struct {
+	Code   string
+	Status int
+	Detail string
+}
+
+func (e *TokenError) Error() string {
+	if e.Detail != "" {
+		return "OAuth token 请求被拒: " + e.Code + ": " + e.Detail
+	}
+	return "OAuth token 请求被拒: " + e.Code
+}
+
+// ErrClientSecretRequired means the provider needs a client_secret
+// the account does not have stored (e.g. created before it was
+// collected); re-authorization with the secret fixes it.
+var ErrClientSecretRequired = errors.New("该服务商 OAuth 需要 client_secret，请重新授权并填写")
+
+// IsInvalidGrant reports whether err is the token endpoint saying
+// the refresh token itself is dead (revoked/expired) — the only
+// refresh failure that means "re-authorize", as opposed to network
+// or server errors that merely fail this sync.
+func IsInvalidGrant(err error) bool {
+	var tokenErr *TokenError
+	return errors.As(err, &tokenErr) && tokenErr.Code == "invalid_grant"
 }
 
 var oauthConfigs = map[string]OAuthConfig{
@@ -37,6 +80,7 @@ var oauthConfigs = map[string]OAuthConfig{
 			"access_type": "offline",
 			"prompt":      "consent",
 		},
+		ClientSecretRequired: true,
 	},
 	"outlook": {
 		AuthURL:  "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
@@ -75,6 +119,9 @@ type OAuthFlow struct {
 	OpenBrowser func(url string) error
 	// Timeout bounds waiting for the loopback callback.
 	Timeout time.Duration
+	// TokenTimeout bounds one token-endpoint request (exchange or
+	// refresh); a hung endpoint must not hang sync forever.
+	TokenTimeout time.Duration
 }
 
 func (f *OAuthFlow) config(kind string) (OAuthConfig, error) {
@@ -112,14 +159,20 @@ func pkceChallenge(verifier string) string {
 // Authorize runs the full flow: loopback listener on a random port,
 // browser to the authorize URL, state-checked callback, code exchange.
 // The listener closes on success, error, context cancel or timeout.
-func (f *OAuthFlow) Authorize(ctx context.Context, kind, clientID, email string) (Tokens, error) {
+func (f *OAuthFlow) Authorize(ctx context.Context, kind string, creds OAuthCredentials, email string) (Tokens, error) {
 	cfg, err := f.config(kind)
 	if err != nil {
 		return Tokens{}, err
 	}
-	if strings.TrimSpace(clientID) == "" {
+	creds.ClientID = strings.TrimSpace(creds.ClientID)
+	creds.ClientSecret = strings.TrimSpace(creds.ClientSecret)
+	if creds.ClientID == "" {
 		return Tokens{}, fmt.Errorf("请填写 OAuth client_id（注册方法见 README）")
 	}
+	if cfg.ClientSecretRequired && creds.ClientSecret == "" {
+		return Tokens{}, fmt.Errorf("请填写 OAuth client_secret（桌面应用的 secret 非机密，注册时与 client_id 一起生成，见 README）")
+	}
+	clientID := creds.ClientID
 	verifier, err := randomToken()
 	if err != nil {
 		return Tokens{}, err
@@ -144,20 +197,34 @@ func (f *OAuthFlow) Authorize(ctx context.Context, kind, clientID, email string)
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// State first, constant-time: a local process racing a bogus
+		// error/code request at the loopback port must not abort or
+		// hijack the real authorization — invalid callbacks are
+		// refused and the flow keeps waiting for the genuine one.
+		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "<p>state 校验失败。</p>")
+			return
+		}
+		deliver := func(res result) {
+			// Non-blocking: a duplicate callback (browser retry,
+			// double submit) must not wedge the handler.
+			select {
+			case results <- res:
+			default:
+			}
+		}
 		switch {
 		case q.Get("error") != "":
 			_, _ = io.WriteString(w, "<p>授权失败，可以关闭此页回到 MailPrune。</p>")
-			results <- result{err: fmt.Errorf("OAuth 授权被拒绝: %s", q.Get("error"))}
-		case q.Get("state") != state:
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, "<p>state 校验失败。</p>")
-			results <- result{err: fmt.Errorf("OAuth state 校验失败，已中止")}
+			deliver(result{err: fmt.Errorf("OAuth 授权被拒绝: %s", q.Get("error"))})
 		case q.Get("code") == "":
 			w.WriteHeader(http.StatusBadRequest)
-			results <- result{err: fmt.Errorf("OAuth 回调缺少授权码")}
+			_, _ = io.WriteString(w, "<p>回调缺少授权码。</p>")
+			deliver(result{err: fmt.Errorf("OAuth 回调缺少授权码")})
 		default:
 			_, _ = io.WriteString(w, "<p>授权成功，可以关闭此页回到 MailPrune。</p>")
-			results <- result{code: q.Get("code")}
+			deliver(result{code: q.Get("code")})
 		}
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -203,31 +270,57 @@ func (f *OAuthFlow) Authorize(ctx context.Context, kind, clientID, email string)
 		if res.err != nil {
 			return Tokens{}, res.err
 		}
-		return f.exchange(ctx, cfg, url.Values{
+		form := url.Values{
 			"grant_type":    {"authorization_code"},
 			"code":          {res.code},
 			"redirect_uri":  {redirectURI},
 			"client_id":     {clientID},
 			"code_verifier": {verifier},
-		})
+		}
+		if cfg.ClientSecretRequired {
+			form.Set("client_secret", creds.ClientSecret)
+		}
+		return f.exchange(ctx, cfg, form)
 	}
 }
 
 // Refresh exchanges a refresh token for a fresh access token.
-func (f *OAuthFlow) Refresh(ctx context.Context, kind, clientID, refreshToken string) (Tokens, error) {
+func (f *OAuthFlow) Refresh(ctx context.Context, kind string, creds OAuthCredentials, refreshToken string) (Tokens, error) {
 	cfg, err := f.config(kind)
 	if err != nil {
 		return Tokens{}, err
 	}
-	return f.exchange(ctx, cfg, url.Values{
+	creds.ClientID = strings.TrimSpace(creds.ClientID)
+	creds.ClientSecret = strings.TrimSpace(creds.ClientSecret)
+	if cfg.ClientSecretRequired && creds.ClientSecret == "" {
+		return Tokens{}, ErrClientSecretRequired
+	}
+	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
-		"client_id":     {clientID},
+		"client_id":     {creds.ClientID},
 		"scope":         {strings.Join(cfg.Scopes, " ")},
-	})
+	}
+	if cfg.ClientSecretRequired {
+		form.Set("client_secret", creds.ClientSecret)
+	}
+	return f.exchange(ctx, cfg, form)
+}
+
+// OAuthClientSecretRequired reports whether a preset kind's token
+// endpoint demands a client_secret, for the add-account form.
+func OAuthClientSecretRequired(kind string) bool {
+	cfg, ok := oauthConfigs[kind]
+	return ok && cfg.ClientSecretRequired
 }
 
 func (f *OAuthFlow) exchange(ctx context.Context, cfg OAuthConfig, form url.Values) (Tokens, error) {
+	timeout := 30 * time.Second
+	if f != nil && f.TokenTimeout > 0 {
+		timeout = f.TokenTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TokenURL,
 		strings.NewReader(form.Encode()))
 	if err != nil {
@@ -254,14 +347,11 @@ func (f *OAuthFlow) exchange(ctx context.Context, cfg OAuthConfig, form url.Valu
 		return Tokens{}, fmt.Errorf("OAuth token 响应无法解析（HTTP %d）", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK || payload.AccessToken == "" {
-		detail := payload.Error
-		if payload.ErrorDesc != "" {
-			detail += ": " + payload.ErrorDesc
+		code := payload.Error
+		if code == "" {
+			code = fmt.Sprintf("http_%d", resp.StatusCode)
 		}
-		if detail == "" {
-			detail = resp.Status
-		}
-		return Tokens{}, fmt.Errorf("OAuth token 请求被拒: %s", detail)
+		return Tokens{}, &TokenError{Code: code, Status: resp.StatusCode, Detail: payload.ErrorDesc}
 	}
 	expires := time.Hour
 	if payload.ExpiresIn > 0 {

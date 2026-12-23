@@ -117,7 +117,7 @@ func (g *Generic) dialSMTP(ctx context.Context, settings mail.Settings, secret s
 	if err := client.Auth(auth); err != nil {
 		_ = client.Close()
 		s.close()
-		return nil, nil, fmt.Errorf("SMTP 登录失败: %w", err)
+		return nil, nil, fmt.Errorf("SMTP 登录失败（%w）: %v", ErrAuthFailed, err)
 	}
 	return client, s, nil
 }
@@ -170,7 +170,7 @@ func (g *Generic) Send(ctx context.Context, settings mail.Settings, secret strin
 }
 
 func isAuthError(err error) bool {
-	return bytes.Contains([]byte(err.Error()), []byte("登录失败")) ||
+	return IsAuthError(err) ||
 		bytes.Contains([]byte(err.Error()), []byte("AUTH"))
 }
 
@@ -222,7 +222,7 @@ func (g *Generic) DeleteMessage(ctx context.Context, settings mail.Settings, sec
 		return fmt.Errorf("服务器不支持 UIDPLUS，拒绝裸 EXPUNGE 以免误删其他已删除邮件；%s 中的副本保留", folder)
 	}
 	if _, err := client.Select(folder, nil).Wait(); err != nil {
-		return fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder, err)
+		return annotateSelectError(folder, err)
 	}
 	uidSet := imap.UIDSet{}
 	uidSet.AddNum(imap.UID(uid))

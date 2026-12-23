@@ -5,6 +5,8 @@ package mailbox
 import (
 	"context"
 	"fmt"
+	"net"
+	stdmail "net/mail"
 	"strings"
 	"sync"
 	"time"
@@ -39,14 +41,30 @@ type Service struct {
 	// (system notification + banner) and must not block.
 	NotifyPrefs NotifyPrefs
 	OnNotify    func(Notification)
+	// OnBodiesBackfilled fires after a background body-backfill
+	// round lands bodies, so the UI can refresh snippets. Must not
+	// block.
+	OnBodiesBackfilled func(accountID int64)
+	// WorkerBackoff is the first retry delay after a failed sync
+	// round (credential failures included); it doubles to a cap.
+	WorkerBackoff time.Duration
 
-	mu           sync.Mutex
-	opsMu        sync.Mutex // serializes pending-op replay (kick vs worker)
-	statuses     map[int64]SyncStatus
-	tokens       map[int64]tokenCacheEntry
-	engineCtx    context.Context
-	engineCancel context.CancelFunc
-	workers      map[int64]bool
+	mu              sync.Mutex
+	opsMu           sync.Mutex // serializes pending-op replay (kick vs worker)
+	statuses        map[int64]SyncStatus
+	tokens          map[int64]tokenCacheEntry
+	tokenCalls      map[int64]*tokenCall
+	engineCtx       context.Context
+	engineCancel    context.CancelFunc
+	workers         map[int64]*workerState
+	backfillRunning map[int64]bool
+}
+
+// workerState is one account's background sync worker.
+type workerState struct {
+	cancel context.CancelFunc
+	wake   chan struct{}
+	done   chan struct{}
 }
 
 // New wires the service. syncer may be nil (tests of account lifecycle).
@@ -56,7 +74,9 @@ func New(st *store.Store, tester provider.Tester, syncer provider.Syncer, log *l
 	}
 	return &Service{store: st, tester: tester, syncer: syncer, log: log,
 		NotifyPrefs: NotifyPrefs{Enabled: true, QuietStart: 22, QuietEnd: 8},
-		statuses:    map[int64]SyncStatus{}, tokens: map[int64]tokenCacheEntry{}}
+		statuses:    map[int64]SyncStatus{}, tokens: map[int64]tokenCacheEntry{},
+		tokenCalls: map[int64]*tokenCall{}, workers: map[int64]*workerState{},
+		backfillRunning: map[int64]bool{}}
 }
 
 // Presets returns the service presets for the add-account form.
@@ -71,6 +91,11 @@ func (s *Service) PresetForEmail(email string) (provider.Preset, bool) {
 type AccountInput struct {
 	Settings mail.Settings
 	Secret   string
+	// OAuthClientSecret is the desktop app's client_secret (not
+	// actually secret for installed apps; still encrypted at rest
+	// and never shown back). Only for OAuth accounts whose
+	// provider requires it.
+	OAuthClientSecret string
 }
 
 // TestResult is a successful connection test.
@@ -78,50 +103,88 @@ type TestResult struct {
 	Folders []mail.Folder
 }
 
-// normalize fills preset defaults for empty fields and validates.
+// normalize fills preset defaults for empty fields and validates
+// everything else strictly: a malformed account must fail here with
+// a clear message, not later as a cryptic login error or a bricked
+// stored account.
 func normalize(input AccountInput) (AccountInput, error) {
-	input.Settings.Email = strings.TrimSpace(input.Settings.Email)
-	if !strings.Contains(input.Settings.Email, "@") {
-		return input, fmt.Errorf("邮箱地址不完整")
+	input.Settings.Email = strings.ToLower(strings.TrimSpace(input.Settings.Email))
+	if addr, err := stdmail.ParseAddress(input.Settings.Email); err != nil ||
+		addr.Address != input.Settings.Email ||
+		!strings.Contains(input.Settings.Email, "@") {
+		return input, fmt.Errorf("邮箱地址不完整或格式不正确")
 	}
-	// Fill preset defaults field by field: the form sends hosts and ports
-	// explicitly but may leave security/auth empty, and coupling the fill
-	// to an empty host silently dropped STARTTLS for presets that need it.
-	if preset, ok := provider.PresetByKind(input.Settings.ProviderKind); ok {
-		def := preset.Settings(input.Settings.Email)
-		if input.Settings.IMAPHost == "" {
-			input.Settings.IMAPHost = def.IMAPHost
-		}
-		if input.Settings.IMAPPort <= 0 {
-			input.Settings.IMAPPort = def.IMAPPort
-		}
-		if input.Settings.IMAPSecurity == "" {
-			input.Settings.IMAPSecurity = def.IMAPSecurity
-		}
-		if input.Settings.SMTPHost == "" {
-			input.Settings.SMTPHost = def.SMTPHost
-		}
-		if input.Settings.SMTPPort <= 0 {
-			input.Settings.SMTPPort = def.SMTPPort
-		}
-		if input.Settings.SMTPSecurity == "" {
-			input.Settings.SMTPSecurity = def.SMTPSecurity
-		}
-		if input.Settings.AuthKind == "" {
-			input.Settings.AuthKind = def.AuthKind
-		}
+	local, domain, _ := strings.Cut(input.Settings.Email, "@")
+	if local == "" || domain == "" || strings.Contains(domain, "..") ||
+		strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return input, fmt.Errorf("邮箱地址不完整或格式不正确")
 	}
+	input.Settings.DisplayName = strings.TrimSpace(input.Settings.DisplayName)
+	input.Settings.ProviderKind = strings.ToLower(strings.TrimSpace(input.Settings.ProviderKind))
+	input.Settings.IMAPHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(input.Settings.IMAPHost)), ".")
+	input.Settings.SMTPHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(input.Settings.SMTPHost)), ".")
+	input.Settings.IMAPSecurity = mail.Security(strings.ToLower(strings.TrimSpace(string(input.Settings.IMAPSecurity))))
+	input.Settings.SMTPSecurity = mail.Security(strings.ToLower(strings.TrimSpace(string(input.Settings.SMTPSecurity))))
+	input.Settings.AuthKind = mail.AuthKind(strings.ToLower(strings.TrimSpace(string(input.Settings.AuthKind))))
+	input.Settings.OAuthClientID = strings.TrimSpace(input.Settings.OAuthClientID)
+	input.Secret = strings.TrimSpace(input.Secret)
+	input.OAuthClientSecret = strings.TrimSpace(input.OAuthClientSecret)
 	if input.Settings.ProviderKind == "" {
 		input.Settings.ProviderKind = provider.ManualKind
+	}
+	preset, known := provider.PresetByKind(input.Settings.ProviderKind)
+	if !known {
+		return input, fmt.Errorf("未知服务商类型 %q", input.Settings.ProviderKind)
+	}
+	// Fill preset defaults field by field: the form sends hosts and
+	// ports explicitly but may leave security/auth empty, and
+	// coupling the fill to an empty host silently dropped STARTTLS
+	// for presets that need it.
+	def := preset.Settings(input.Settings.Email)
+	if input.Settings.IMAPHost == "" {
+		input.Settings.IMAPHost = def.IMAPHost
+	}
+	if input.Settings.IMAPPort == 0 {
+		input.Settings.IMAPPort = def.IMAPPort
+	}
+	if input.Settings.IMAPSecurity == "" {
+		input.Settings.IMAPSecurity = def.IMAPSecurity
+	}
+	if input.Settings.SMTPHost == "" {
+		input.Settings.SMTPHost = def.SMTPHost
+	}
+	if input.Settings.SMTPPort == 0 {
+		input.Settings.SMTPPort = def.SMTPPort
+	}
+	if input.Settings.SMTPSecurity == "" {
+		input.Settings.SMTPSecurity = def.SMTPSecurity
+	}
+	if input.Settings.AuthKind == "" {
+		input.Settings.AuthKind = def.AuthKind
 	}
 	if input.Settings.IMAPHost == "" || input.Settings.SMTPHost == "" {
 		return input, fmt.Errorf("请填写 IMAP 与 SMTP 服务器")
 	}
-	if input.Settings.IMAPPort <= 0 {
+	for _, host := range []struct{ label, value string }{
+		{"IMAP", input.Settings.IMAPHost}, {"SMTP", input.Settings.SMTPHost},
+	} {
+		if err := validateHost(host.value); err != nil {
+			return input, fmt.Errorf("%s 服务器地址不正确：%v", host.label, err)
+		}
+	}
+	if input.Settings.IMAPPort == 0 {
 		input.Settings.IMAPPort = 993
 	}
-	if input.Settings.SMTPPort <= 0 {
+	if input.Settings.SMTPPort == 0 {
 		input.Settings.SMTPPort = 465
+	}
+	for _, port := range []struct {
+		label string
+		value int
+	}{{"IMAP", input.Settings.IMAPPort}, {"SMTP", input.Settings.SMTPPort}} {
+		if port.value < 1 || port.value > 65535 {
+			return input, fmt.Errorf("%s 端口须在 1–65535 之间", port.label)
+		}
 	}
 	if input.Settings.IMAPSecurity == "" {
 		input.Settings.IMAPSecurity = mail.SecurityTLS
@@ -129,10 +192,45 @@ func normalize(input AccountInput) (AccountInput, error) {
 	if input.Settings.SMTPSecurity == "" {
 		input.Settings.SMTPSecurity = mail.SecurityTLS
 	}
+	for _, sec := range []struct {
+		label string
+		value mail.Security
+	}{{"IMAP", input.Settings.IMAPSecurity}, {"SMTP", input.Settings.SMTPSecurity}} {
+		if sec.value != mail.SecurityTLS && sec.value != mail.SecurityStartTLS {
+			return input, fmt.Errorf("%s 安全模式须为 TLS 或 STARTTLS", sec.label)
+		}
+	}
 	if input.Settings.AuthKind == "" {
 		input.Settings.AuthKind = mail.AuthPassword
 	}
+	switch input.Settings.AuthKind {
+	case mail.AuthPassword, mail.AuthAppPassword, mail.AuthOAuth2:
+	default:
+		return input, fmt.Errorf("未知认证方式 %q", input.Settings.AuthKind)
+	}
+	if input.Settings.AuthKind != mail.AuthOAuth2 {
+		// No stale OAuth identity on a password account.
+		input.Settings.OAuthClientID = ""
+		input.OAuthClientSecret = ""
+	}
 	return input, nil
+}
+
+// validateHost rejects schemes, paths, whitespace and host:port
+// forms (the port has its own field); bare IPv6 is allowed.
+func validateHost(host string) error {
+	if host == "" || strings.ContainsAny(host, " \t/\\") ||
+		strings.Contains(host, "://") {
+		return fmt.Errorf("%q", host)
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return fmt.Errorf("%q（端口请填在端口栏）", host)
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+		strings.Contains(host, "..") {
+		return fmt.Errorf("%q", host)
+	}
+	return nil
 }
 
 // TestConnection verifies IMAP (login + folders) and SMTP (login) without saving.
@@ -140,6 +238,9 @@ func (s *Service) TestConnection(ctx context.Context, input AccountInput) (TestR
 	input, err := normalize(input)
 	if err != nil {
 		return TestResult{}, err
+	}
+	if input.Settings.AuthKind == mail.AuthOAuth2 {
+		return TestResult{}, fmt.Errorf("OAuth 账号请用「OAuth 登录并保存」，不能用密码测试")
 	}
 	if input.Secret == "" {
 		return TestResult{}, fmt.Errorf("请填写密码或授权码")
@@ -157,6 +258,10 @@ func (s *Service) TestConnection(ctx context.Context, input AccountInput) (TestR
 // AddAccount tests the connection first and only then saves, so a stored
 // account is one that demonstrably logged in.
 func (s *Service) AddAccount(ctx context.Context, input AccountInput) (store.Account, TestResult, error) {
+	if input.Settings.AuthKind == mail.AuthOAuth2 {
+		return store.Account{}, TestResult{},
+			fmt.Errorf("OAuth 账号请用「OAuth 登录并保存」添加")
+	}
 	result, err := s.TestConnection(ctx, input)
 	if err != nil {
 		return store.Account{}, TestResult{}, err
@@ -176,25 +281,99 @@ func (s *Service) ListAccounts(ctx context.Context) ([]store.Account, error) {
 	return s.store.ListAccounts()
 }
 
-// UpdateAccount rewrites an account; an empty secret keeps the stored one.
-// It does not re-test: editing a label must not require the server.
+// UpdateAccount rewrites an account after re-testing the connection
+// with the new settings, so a typo'd host or rotated password is
+// caught here instead of bricking background sync. An empty secret
+// keeps the stored one. Disabling is the exception: stopping sync
+// must always work, even offline, so enabled=false saves untested
+// (re-enabling re-tests). OAuth accounts keep their authorization:
+// changing client_id/secret or flipping into OAuth requires the
+// browser flow, and flipping out to password clears OAuth state.
 func (s *Service) UpdateAccount(ctx context.Context, id int64, input AccountInput, enabled bool) (store.Account, error) {
+	existing, err := s.store.GetAccount(id)
+	if err != nil {
+		return store.Account{}, err
+	}
 	normalized, err := normalize(input)
 	if err != nil {
 		return store.Account{}, err
 	}
-	return s.store.UpdateAccount(id, normalized.Settings, normalized.Secret, enabled)
+	settings := normalized.Settings
+	if settings.AuthKind == mail.AuthOAuth2 {
+		if existing.Settings.AuthKind != mail.AuthOAuth2 {
+			return store.Account{}, fmt.Errorf("该账号不是 OAuth 登录；改用 OAuth 请删除后重新添加，或在账号管理里重新授权")
+		}
+		if settings.OAuthClientID == "" {
+			settings.OAuthClientID = existing.Settings.OAuthClientID
+		}
+		if settings.OAuthClientID != existing.Settings.OAuthClientID ||
+			normalized.OAuthClientSecret != "" {
+			return store.Account{}, fmt.Errorf("更换 OAuth client_id/client_secret 需重新授权，请在账号管理里点「重新授权」")
+		}
+		if settings.ProviderKind != existing.Settings.ProviderKind {
+			return store.Account{}, fmt.Errorf("OAuth 账号不能更换服务商类型")
+		}
+	} else if normalized.Secret == "" && existing.Settings.AuthKind == mail.AuthOAuth2 {
+		return store.Account{}, fmt.Errorf("改用密码登录请填写密码或授权码")
+	}
+
+	if enabled {
+		var secret string
+		if settings.AuthKind == mail.AuthOAuth2 {
+			// Test with a live access token (refreshing if needed);
+			// a dead refresh surfaces as NeedsReauth, not a save.
+			secret, err = s.credential(ctx, id)
+			if err != nil {
+				return store.Account{}, err
+			}
+		} else if normalized.Secret != "" {
+			secret = normalized.Secret
+		} else {
+			secret, err = s.store.Secret(id)
+			if err != nil {
+				return store.Account{}, err
+			}
+		}
+		if _, err := s.tester.TestIMAP(ctx, settings, secret); err != nil {
+			return store.Account{}, err
+		}
+		if err := s.tester.TestSMTP(ctx, settings, secret); err != nil {
+			return store.Account{}, err
+		}
+	}
+
+	account, err := s.store.UpdateAccountOAuth(id, settings,
+		normalized.Secret, normalized.OAuthClientSecret, enabled)
+	if err != nil {
+		return store.Account{}, err
+	}
+	if settings.AuthKind != mail.AuthOAuth2 {
+		s.clearToken(id)
+	}
+	if !enabled {
+		s.stopWorker(id)
+		s.setStatus(id, SyncStatus{State: SyncNever})
+	} else {
+		s.ensureWorker(id)
+		s.kickWorker(id)
+	}
+	return account, nil
 }
 
 // DeleteAccount removes an account, its stored credential, its FTS
 // entries (store-side) and its attachment files. Content-addressed
 // files another account or draft still references are kept.
 func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
+	s.stopWorker(id)
 	candidates, _ := s.store.AccountAttachmentPaths(id)
 	if err := s.store.DeleteAccount(id); err != nil {
 		return err
 	}
 	s.pruneAttachmentFiles(candidates)
+	s.clearToken(id)
+	s.mu.Lock()
+	delete(s.statuses, id)
+	s.mu.Unlock()
 	s.log.Info("Account deleted", map[string]any{"id": id})
 	return nil
 }

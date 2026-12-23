@@ -107,7 +107,7 @@ func TestAddOAuthAccountAndTokenLifecycle(t *testing.T) {
 
 	account, _, err := svc.AddOAuthAccount(ctx, AccountInput{Settings: mail.Settings{
 		Email: "user@gmail.com", ProviderKind: "gmail",
-	}}, "client-123")
+	}}, "client-123", "secret-123")
 	if err != nil {
 		t.Fatalf("AddOAuthAccount: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestAddOAuthAccountAndTokenLifecycle(t *testing.T) {
 
 	// Reauthorize recovers with a fresh refresh token.
 	harness.dead = false
-	if err := svc.ReauthorizeOAuth(ctx, account.ID, ""); err != nil {
+	if err := svc.ReauthorizeOAuth(ctx, account.ID, "", ""); err != nil {
 		t.Fatalf("ReauthorizeOAuth: %v", err)
 	}
 	if refresh, _ := st.OAuthRefresh(account.ID); refresh != "refresh-1" {

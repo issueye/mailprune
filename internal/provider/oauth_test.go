@@ -112,7 +112,7 @@ func TestOAuthAuthorizePKCEAndState(t *testing.T) {
 		}()
 		return nil
 	})
-	tokens, err := flow.Authorize(context.Background(), "gmail", "client-123", "user@example.com")
+	tokens, err := flow.Authorize(context.Background(), "gmail", OAuthCredentials{ClientID: "client-123", ClientSecret: "secret-123"}, "user@example.com")
 	if err != nil {
 		t.Fatalf("Authorize: %v (url %s)", err, authURL)
 	}
@@ -124,24 +124,46 @@ func TestOAuthAuthorizePKCEAndState(t *testing.T) {
 	}
 }
 
-// TestOAuthAuthorizeRejectsBadState: a callback with the wrong state
-// aborts instead of exchanging the code.
-func TestOAuthAuthorizeRejectsBadState(t *testing.T) {
+// TestOAuthAuthorizeIgnoresForgedCallback: a local process racing a
+// bogus error/code callback (wrong state) at the loopback port must
+// not abort or hijack the authorization; the genuine callback that
+// follows still completes, and a duplicate callback does not wedge.
+func TestOAuthAuthorizeIgnoresForgedCallback(t *testing.T) {
 	token := newFakeTokenServer(t)
 	flow := token.flow(func(u string) error {
 		parsed, _ := url.Parse(u)
 		redirect := parsed.Query().Get("redirect_uri")
+		state := parsed.Query().Get("state")
+		token.challenge = parsed.Query().Get("code_challenge")
 		go func() {
-			resp, err := http.Get(redirect + "?code=auth-code-1&state=forged")
-			if err == nil {
-				_ = resp.Body.Close()
+			for _, forged := range []string{
+				"?error=access_denied&state=forged",
+				"?code=auth-code-1&state=forged",
+			} {
+				resp, err := http.Get(redirect + forged)
+				if err == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusBadRequest {
+						t.Errorf("forged callback status = %d, want 400", resp.StatusCode)
+					}
+				}
+			}
+			for i := 0; i < 2; i++ { // genuine + duplicate
+				resp, err := http.Get(redirect + "?code=auth-code-1&state=" + state)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
 			}
 		}()
 		return nil
 	})
-	if _, err := flow.Authorize(context.Background(), "gmail", "client-123", ""); err == nil ||
-		!strings.Contains(err.Error(), "state") {
-		t.Fatalf("Authorize with forged state err = %v", err)
+	tokens, err := flow.Authorize(context.Background(), "gmail",
+		OAuthCredentials{ClientID: "client-123", ClientSecret: "secret-123"}, "")
+	if err != nil {
+		t.Fatalf("Authorize after forged callbacks: %v", err)
+	}
+	if tokens.AccessToken != "access-1" {
+		t.Fatalf("tokens = %+v", tokens)
 	}
 }
 
@@ -150,14 +172,14 @@ func TestOAuthAuthorizeRejectsBadState(t *testing.T) {
 func TestOAuthRefreshAndDeadToken(t *testing.T) {
 	token := newFakeTokenServer(t)
 	flow := token.flow(nil)
-	tokens, err := flow.Refresh(context.Background(), "outlook", "client-123", "refresh-1")
+	tokens, err := flow.Refresh(context.Background(), "outlook", OAuthCredentials{ClientID: "client-123"}, "refresh-1")
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
 	if tokens.AccessToken != "access-r1" || tokens.RefreshToken != "refresh-r1" {
 		t.Fatalf("tokens = %+v", tokens)
 	}
-	if _, err := flow.Refresh(context.Background(), "outlook", "client-123", "refresh-dead"); err == nil ||
+	if _, err := flow.Refresh(context.Background(), "outlook", OAuthCredentials{ClientID: "client-123"}, "refresh-dead"); err == nil ||
 		!strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("dead refresh err = %v", err)
 	}

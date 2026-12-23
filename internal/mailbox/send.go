@@ -40,10 +40,19 @@ func (s *Service) specialFolder(ctx context.Context, account store.Account,
 	}
 	if s.tester != nil {
 		if folders, err := s.tester.TestIMAP(ctx, account.Settings, secret); err == nil {
+			allMail := ""
 			for _, f := range folders {
-				if f.Special == special {
+				if f.Special == special && !f.Excluded {
 					return f.Name
 				}
+				if f.Special == mail.SpecialAll {
+					allMail = f.Name
+				}
+			}
+			// Label-based servers have no archive folder; all-mail
+			// is the archive target there.
+			if special == mail.SpecialArchive && allMail != "" {
+				return allMail
 			}
 		}
 	}
@@ -121,6 +130,13 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	folder := s.specialFolder(ctx, account, secret, mail.SpecialDrafts, "Drafts")
 	uid, err := sender.Append(ctx, account.Settings, secret, folder,
 		[]string{`\Draft`}, raw)
+	if err != nil && s.handleAuthFailure(ctx, draft.AccountID, err) {
+		if fresh, credErr := s.credential(ctx, draft.AccountID); credErr == nil {
+			secret = fresh
+			uid, err = sender.Append(ctx, account.Settings, secret, folder,
+				[]string{`\Draft`}, raw)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -355,6 +371,12 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 	rcpts := strings.Split(item.Recipients, ", ")
 	sendErr := sender.Send(ctx, account.Settings, secret,
 		account.Settings.Email, rcpts, item.RawSend)
+	if sendErr != nil && provider.IsAuthError(sendErr) {
+		// Revoked access token: clear + refresh now so the queued
+		// retry presents a fresh token (or NeedsReauth surfaces).
+		// The message was not delivered (auth precedes DATA).
+		s.handleAuthFailure(ctx, item.AccountID, sendErr)
+	}
 	if sendErr != nil {
 		if provider.IsAmbiguousSend(sendErr) {
 			// May already be delivered: park it for a human.
@@ -400,6 +422,9 @@ func (s *Service) appendSent(ctx context.Context, sender provider.Sender,
 	folder := s.specialFolder(ctx, account, secret, mail.SpecialSent, "Sent")
 	if _, err := sender.Append(ctx, account.Settings, secret, folder,
 		[]string{`\Seen`}, item.RawSent); err != nil {
+		if provider.IsAuthError(err) {
+			s.handleAuthFailure(ctx, account.ID, err)
+		}
 		next := time.Now().Add(backoff(max(1, item.Attempts))).UnixMilli()
 		_ = s.store.FinishOutbox(item.ID, store.OutboxSent,
 			"已发送，但保存到已发送失败："+err.Error(), next, false)

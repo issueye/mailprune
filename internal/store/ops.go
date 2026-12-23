@@ -108,6 +108,53 @@ func (s *Store) EnqueueOp(op PendingOp) (PendingOp, error) {
 	}
 	id, _ := res.LastInsertId()
 
+	// Keep the server-count estimate in step with the optimistic
+	// apply, so unread badges (which read server counts once
+	// synced, including unsynced older mail) move immediately
+	// instead of waiting for the next sync to overwrite them.
+	var wasSeen int
+	var msgFolderID int64
+	if err := tx.QueryRow(`SELECT seen, folder_id FROM messages WHERE id=?`,
+		op.MessageID).Scan(&wasSeen, &msgFolderID); err == nil {
+		adjust := func(folderID int64, dTotal, dUnread int) {
+			_, _ = tx.Exec(`UPDATE folders SET
+				server_total=MAX(0, server_total+?),
+				server_unread=MAX(0, server_unread+?)
+				WHERE id=? AND last_sync_at > 0`, dTotal, dUnread, folderID)
+		}
+		unseen := 0
+		if wasSeen == 0 {
+			unseen = 1
+		}
+		switch op.Kind {
+		case mail.OpMarkSeen:
+			adjust(msgFolderID, 0, -unseen)
+		case mail.OpMarkUnseen:
+			if wasSeen != 0 {
+				adjust(msgFolderID, 0, 1)
+			}
+		case mail.OpFlag, mail.OpUnflag:
+		default: // move / delete / archive / purge leaves the source
+			adjust(msgFolderID, -1, -unseen)
+			if op.Kind != mail.OpPurge {
+				var targetID int64
+				var err error
+				if op.TargetFolder != "" {
+					err = tx.QueryRow(`SELECT id FROM folders
+						WHERE account_id=? AND name=?`,
+						op.AccountID, op.TargetFolder).Scan(&targetID)
+				} else if op.TargetSpecial != "" {
+					err = tx.QueryRow(`SELECT id FROM folders
+						WHERE account_id=? AND special=? ORDER BY id LIMIT 1`,
+						op.AccountID, op.TargetSpecial).Scan(&targetID)
+				}
+				if err == nil && targetID != 0 && targetID != msgFolderID {
+					adjust(targetID, 1, unseen)
+				}
+			}
+		}
+	}
+
 	// Optimistic local apply, keyed by the local message row.
 	switch op.Kind {
 	case mail.OpMarkSeen, mail.OpMarkUnseen:

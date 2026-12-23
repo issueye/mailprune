@@ -52,6 +52,13 @@ const (
 	SpecialTrash   SpecialUse = "trash"
 	SpecialJunk    SpecialUse = "junk"
 	SpecialArchive SpecialUse = "archive"
+	// Virtual system views (all-mail / important / starred). They
+	// duplicate messages that live in real folders, so they are
+	// classified but never synced (Folder.Excluded); all-mail still
+	// serves as the archive target on label-based servers.
+	SpecialAll       SpecialUse = "all"
+	SpecialImportant SpecialUse = "important"
+	SpecialFlagged   SpecialUse = "flagged"
 )
 
 // Folder is one mailbox folder as listed by the server.
@@ -61,6 +68,10 @@ type Folder struct {
 	Special   SpecialUse
 	// Selectable is false for container-only folders (\Noselect).
 	Selectable bool
+	// Excluded marks a virtual system view that must not be synced:
+	// its messages already live in real folders, and syncing it would
+	// double bodies, counts and search hits.
+	Excluded bool
 }
 
 // Attachment is one attachment's metadata, recorded from BODYSTRUCTURE
@@ -140,6 +151,11 @@ type FlagState struct {
 type FolderCursor struct {
 	UIDValidity uint32
 	MaxUID      uint32
+	// MinUID is the oldest stored UID; present UIDs below it are
+	// older mail not yet backfilled (the initial-fetch cap).
+	MinUID uint32
+	// Stored is how many messages are stored for the folder.
+	Stored int
 }
 
 // FolderSync is one folder's sync outcome: the full present-UID flag
@@ -150,11 +166,38 @@ type FolderSync struct {
 	UIDNext     uint32
 	Present     []FlagState
 	New         []Message
+	// PresentPartial: Present is only the flags of New (a later
+	// envelope batch of the same folder), not the folder's full
+	// present set — the store must not delete anything for it.
+	PresentPartial bool
+	// ServerTotal/ServerUnread count every message on the server,
+	// including older mail not yet backfilled, so unread badges
+	// never under-report because of the initial-fetch cap.
+	ServerTotal  int
+	ServerUnread int
+	// UnsyncedOlder is how many present messages are still not
+	// stored (older than the backfill frontier).
+	UnsyncedOlder int
+	// Partial: more envelopes remain for this folder (new beyond
+	// the round's chunk, or older backfill); the next round
+	// continues where this one stopped.
+	Partial bool
+	// Backfill: New holds older mail being backfilled, not fresh
+	// arrivals (no new-mail notification).
+	Backfill bool
 }
 
-// SyncResult is one account's whole sync outcome.
+// SyncResult is one account's whole sync outcome. Listed is every
+// folder the server listed (excluded virtual views included), so the
+// caller can prune vanished folders even when some folder failed;
+// Folders holds the per-folder outcomes that completed (a folder may
+// appear several times, one per envelope batch).
 type SyncResult struct {
 	Folders []FolderSync
+	Listed  []Folder
+	// Partial: at least one folder still has envelopes to fetch;
+	// the next round continues progressively.
+	Partial bool
 }
 
 // Address is one mailbox address with an optional display name.

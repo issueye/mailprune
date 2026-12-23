@@ -95,6 +95,9 @@ type Msg struct {
 type Folder struct {
 	uidValidity uint32
 	msgs        []Msg
+	// attrs are explicit LIST attributes (e.g. `\All`); empty means
+	// derive from the well-known name table.
+	attrs []string
 }
 
 func (f *Folder) uidNext() uint32 {
@@ -126,8 +129,22 @@ type IMAP struct {
 	noIdle    bool
 	noUIDPlus bool
 	failCopy  bool
-	tlsCfg    *tls.Config
-	startTLS  bool
+	// requireID makes SELECT fail with "Unsafe Login" until the
+	// session sends an ID command (NetEase-style).
+	requireID bool
+	// failSelect names folders whose SELECT fails (per-folder
+	// sync failure injection).
+	failSelect map[string]bool
+	tlsCfg     *tls.Config
+	startTLS   bool
+
+	// LoginCount / IDCount / LastListReturnSpecialUse record wire
+	// behavior for assertions (batch fetch = one login, ID
+	// handshake sent, SPECIAL-USE requested). Guarded by mu; read
+	// via the accessor methods.
+	loginCount               int
+	idCount                  int
+	lastListReturnSpecialUse bool
 
 	mu      sync.Mutex
 	folders map[string]*Folder
@@ -143,6 +160,7 @@ func NewIMAP(t *testing.T, startTLS bool) (*IMAP, *tls.Config) {
 		User: "user@example.com", Pass: "auth-code-1234",
 		tlsCfg: serverTLS, startTLS: startTLS,
 		folders: map[string]*Folder{}, idleCh: make(chan struct{}, 16),
+		failSelect: map[string]bool{},
 	}
 	f.addFolder("INBOX", 1001)
 	f.addFolder("Sent", 1002)
@@ -300,7 +318,7 @@ func (f *IMAP) caps(tlsDone bool) string {
 	if !noMove {
 		caps = append(caps, "MOVE")
 	}
-	caps = append(caps, "ID")
+	caps = append(caps, "ID", "SPECIAL-USE", "LIST-EXTENDED")
 	if f.startTLS && !tlsDone {
 		caps = append(caps, "STARTTLS", "LOGINDISABLED")
 	} else {
@@ -319,6 +337,7 @@ func (f *IMAP) serve(conn net.Conn) {
 	}
 	tlsDone := !f.startTLS
 	authed := false
+	idSeen := false
 	send("* OK [CAPABILITY %s] fake ready", f.caps(tlsDone))
 	selected := ""
 	for {
@@ -392,6 +411,7 @@ func (f *IMAP) serve(conn net.Conn) {
 			raw, _ := base64.StdEncoding.DecodeString(initial)
 			f.mu.Lock()
 			f.AuthUsed = "XOAUTH2"
+			f.loginCount++
 			ok := f.OAuthToken != "" &&
 				string(raw) == "user="+f.User+"\x01auth=Bearer "+f.OAuthToken+"\x01\x01"
 			f.mu.Unlock()
@@ -407,6 +427,7 @@ func (f *IMAP) serve(conn net.Conn) {
 			user, pass := parseLogin(rest)
 			f.mu.Lock()
 			f.AuthUsed = "LOGIN"
+			f.loginCount++
 			f.mu.Unlock()
 			if user == f.User && pass == f.Pass {
 				authed = true
@@ -415,26 +436,48 @@ func (f *IMAP) serve(conn net.Conn) {
 				send("%s NO [AUTHENTICATIONFAILED] bad credentials", tag)
 			}
 		case "ID":
+			idSeen = true
+			f.mu.Lock()
+			f.idCount++
+			f.mu.Unlock()
 			send(`* ID ("name" "fake" "version" "1.0")`)
 			send("%s OK id done", tag)
 		case "LIST":
+			// Like real servers, special-use attributes are only
+			// returned when the client asks (RETURN (SPECIAL-USE));
+			// a plain LIST carries none.
+			returnSpecial := strings.Contains(strings.ToUpper(rest), "SPECIAL-USE")
 			f.mu.Lock()
+			f.lastListReturnSpecialUse = returnSpecial
 			for _, name := range f.order {
 				attrs := `\HasNoChildren`
-				if attr, ok := specialAttrs[name]; ok {
-					attrs += " " + attr
+				if returnSpecial {
+					if explicit := f.folders[name].attrs; len(explicit) > 0 {
+						attrs += " " + strings.Join(explicit, " ")
+					} else if attr, ok := specialAttrs[name]; ok {
+						attrs += " " + attr
+					}
 				}
-				send(`* LIST (%s) "/" %s`, attrs, quoteIMAP(name))
+				send(`* LIST (%s) "/" %s`, attrs, quoteIMAP(encodeMailboxName(name)))
 			}
 			f.mu.Unlock()
 			send("%s OK list done", tag)
 		case "SELECT", "EXAMINE":
-			name := unquoteIMAP(strings.TrimSpace(rest))
+			name := decodeMailboxName(unquoteIMAP(strings.TrimSpace(rest)))
 			f.mu.Lock()
 			fld := f.folders[name]
+			requireID, failSelect := f.requireID, f.failSelect[name]
 			f.mu.Unlock()
 			if fld == nil {
 				send("%s NO no such mailbox", tag)
+				continue
+			}
+			if requireID && !idSeen {
+				send("%s NO [ALERT] Unsafe Login. Please contact kefu for help", tag)
+				continue
+			}
+			if failSelect {
+				send("%s NO select failed (injected)", tag)
 				continue
 			}
 			selected = name
@@ -547,6 +590,54 @@ func (f *IMAP) AddFolder(name string) {
 	}
 }
 
+// AddFolderWithAttrs creates a folder with explicit LIST attributes
+// (returned only on RETURN (SPECIAL-USE), like a real server).
+func (f *IMAP) AddFolderWithAttrs(name string, attrs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.folders[name] == nil {
+		f.addFolder(name, uint32(2000+len(f.order)))
+	}
+	f.folders[name].attrs = attrs
+}
+
+// AddGmailLabels adds a Gmail-style label folder set: localized
+// system labels under [Gmail]/ carrying \All / \Important /
+// \Flagged / \Sent / \Drafts / \Trash / \Junk attributes.
+func (f *IMAP) AddGmailLabels() {
+	f.AddFolderWithAttrs("[Gmail]/所有邮件", `\All`)
+	f.AddFolderWithAttrs("[Gmail]/重要", `\Important`)
+	f.AddFolderWithAttrs("[Gmail]/已加星标", `\Flagged`)
+	f.AddFolderWithAttrs("[Gmail]/已发送", `\Sent`)
+	f.AddFolderWithAttrs("[Gmail]/草稿", `\Drafts`)
+	f.AddFolderWithAttrs("[Gmail]/垃圾箱", `\Trash`)
+	f.AddFolderWithAttrs("[Gmail]/垃圾邮件", `\Junk`)
+}
+
+// SetRequireID toggles the NetEase-style ID requirement.
+func (f *IMAP) SetRequireID(v bool) { f.mu.Lock(); f.requireID = v; f.mu.Unlock() }
+
+// SetFailSelect toggles SELECT failure for one folder.
+func (f *IMAP) SetFailSelect(folder string, v bool) {
+	f.mu.Lock()
+	f.failSelect[folder] = v
+	f.mu.Unlock()
+}
+
+// LoginCount returns how many LOGIN/AUTHENTICATE attempts arrived.
+func (f *IMAP) LoginCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.loginCount }
+
+// IDCount returns how many ID commands arrived.
+func (f *IMAP) IDCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.idCount }
+
+// LastListReturnSpecialUse reports whether the last LIST requested
+// RETURN (SPECIAL-USE).
+func (f *IMAP) LastListReturnSpecialUse() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastListReturnSpecialUse
+}
+
 // RemoveFolder deletes a folder server-side (conflict injection).
 func (f *IMAP) RemoveFolder(name string) {
 	f.mu.Lock()
@@ -582,7 +673,7 @@ func (f *IMAP) serveMoveCopy(send func(string, ...any), tag, folder, rest string
 		return
 	}
 	want := parseUIDSet(fields[0])
-	dest := fields[1]
+	dest := decodeMailboxName(fields[1])
 	f.mu.Lock()
 	src, dst := f.folders[folder], f.folders[dest]
 	if src == nil || dst == nil {
@@ -636,7 +727,7 @@ func (f *IMAP) serveAppend(send func(string, ...any), r *bufio.Reader, tag, rest
 		send("%s BAD append syntax", tag)
 		return
 	}
-	folder := fields[0]
+	folder := decodeMailboxName(fields[0])
 	var flags []string
 	size := 0
 	if i := strings.Index(rest, "("); i >= 0 {
@@ -1365,4 +1456,74 @@ func (f *SMTP) Submissions() []Submission {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]Submission(nil), f.sent...)
+}
+
+// Modified UTF-7 mailbox names (RFC 3501 §5.1.3): non-ASCII folder
+// names travel as &<modified-base64>- sequences. The fake stores
+// Unicode names and converts at the wire, like a real server, so
+// localized Gmail labels exercise the client's codec too.
+func encodeMailboxName(name string) string {
+	var out strings.Builder
+	var run []rune
+	flush := func() {
+		if len(run) == 0 {
+			return
+		}
+		var raw []byte
+		for _, r := range run {
+			raw = append(raw, byte(r>>8), byte(r))
+		}
+		encoded := base64.StdEncoding.EncodeToString(raw)
+		encoded = strings.ReplaceAll(strings.TrimRight(encoded, "="), "/", ",")
+		out.WriteString("&" + encoded + "-")
+		run = nil
+	}
+	for _, r := range name {
+		switch {
+		case r == '&':
+			flush()
+			out.WriteString("&-")
+		case r >= 0x20 && r <= 0x7e:
+			flush()
+			out.WriteRune(r)
+		default:
+			run = append(run, r)
+		}
+	}
+	flush()
+	return out.String()
+}
+
+func decodeMailboxName(name string) string {
+	var out strings.Builder
+	for i := 0; i < len(name); {
+		if name[i] != '&' {
+			out.WriteByte(name[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(name[i:], '-')
+		if end < 0 {
+			out.WriteString(name[i:])
+			break
+		}
+		chunk := name[i+1 : i+end]
+		if chunk == "" {
+			out.WriteByte('&')
+		} else {
+			b64 := strings.ReplaceAll(chunk, ",", "/")
+			for len(b64)%4 != 0 {
+				b64 += "="
+			}
+			if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				for j := 0; j+1 < len(raw); j += 2 {
+					out.WriteRune(rune(raw[j])<<8 | rune(raw[j+1]))
+				}
+			} else {
+				out.WriteString(name[i : i+end+1])
+			}
+		}
+		i += end + 1
+	}
+	return out.String()
 }

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -37,12 +38,31 @@ type Syncer interface {
 	Watch(ctx context.Context, settings mail.Settings, secret string, notify func()) error
 }
 
+// StreamingSyncer is the per-folder-commit form of Sync: emit is
+// called with each completed folder (or envelope batch) as soon as
+// it lands, so a failure or budget stop later in the round does not
+// discard folders already synced. The returned result carries the
+// full LIST (for pruning) and whether more remains; a non-nil error
+// still leaves the emitted folders valid.
+type StreamingSyncer interface {
+	SyncStreaming(ctx context.Context, settings mail.Settings, secret string,
+		cursors map[string]mail.FolderCursor,
+		emit func(mail.FolderSync) error) (mail.SyncResult, error)
+}
+
 // ErrIdleUnsupported means the server does not advertise IDLE.
 var ErrIdleUnsupported = errors.New("provider: IDLE not supported")
 
-// maxInitialFetch caps a first sync (or UIDValidity reset) to the newest
-// messages per folder; older mail stays on the server for later phases.
-const maxInitialFetch = 500
+// Envelope chunking: one round fetches at most maxEnvelopesPerFolder
+// new envelopes and the same number of older backfill envelopes per
+// folder, in FETCH batches of envelopeBatchSize, checking the
+// session budget between batches. A huge mailbox therefore makes
+// progressive, committed progress every round instead of timing out
+// as a whole and never completing.
+const (
+	maxEnvelopesPerFolder = 500
+	envelopeBatchSize     = 100
+)
 
 // Fetcher is the on-demand side: one message's body, or one attachment
 // part's decoded bytes. Separate from Syncer so envelope sync stays
@@ -54,11 +74,53 @@ type Fetcher interface {
 		folder string, uid uint32, partID, encoding string) ([]byte, error)
 }
 
-// Sync implements Syncer: LIST, then per selectable folder EXAMINE,
-// present-UID/flag reconciliation, and envelope+structure fetch for
-// new UIDs only.
+// BodyRequest identifies one body to fetch in a batch.
+type BodyRequest struct {
+	Folder string
+	UID    uint32
+}
+
+// BodyResult is one batch outcome; Err is per-message (a vanished
+// message must not fail the whole batch).
+type BodyResult struct {
+	Folder      string
+	UID         uint32
+	Body        mail.BodyContent
+	Attachments []mail.Attachment
+	Err         error
+}
+
+// BatchFetcher fetches many bodies over one connection (one login),
+// for progressive backfill: logging in per message is slow and
+// trips provider rate limits.
+type BatchFetcher interface {
+	FetchBodies(ctx context.Context, settings mail.Settings, secret string,
+		requests []BodyRequest) ([]BodyResult, error)
+}
+
+// Sync implements Syncer by collecting the streaming form. On error
+// the folders that completed are still returned alongside it.
 func (g *Generic) Sync(ctx context.Context, settings mail.Settings, secret string,
 	cursors map[string]mail.FolderCursor) (mail.SyncResult, error) {
+	var collected []mail.FolderSync
+	result, err := g.SyncStreaming(ctx, settings, secret, cursors,
+		func(fs mail.FolderSync) error {
+			collected = append(collected, fs)
+			return nil
+		})
+	result.Folders = collected
+	return result, err
+}
+
+// SyncStreaming implements StreamingSyncer: LIST (with SPECIAL-USE),
+// then per selectable, non-excluded folder EXAMINE, present-UID/flag
+// reconciliation, and envelope+structure fetch for new UIDs plus an
+// older-mail backfill slice, emitted batch by batch. One folder's
+// failure does not discard the others; the first error is returned
+// after the round, with Listed still populated for pruning.
+func (g *Generic) SyncStreaming(ctx context.Context, settings mail.Settings, secret string,
+	cursors map[string]mail.FolderCursor,
+	emit func(mail.FolderSync) error) (mail.SyncResult, error) {
 	client, s, err := g.dialIMAP(ctx, settings, secret, nil)
 	if err != nil {
 		return mail.SyncResult{}, err
@@ -67,50 +129,88 @@ func (g *Generic) Sync(ctx context.Context, settings mail.Settings, secret strin
 	defer func() { _ = client.Close() }()
 	defer func() { _ = client.Logout().Wait() }()
 
-	listed, err := client.List("", "*", nil).Collect()
+	listed, err := listFolders(client)
 	if err != nil {
-		return mail.SyncResult{}, fmt.Errorf("IMAP 文件夹列表失败: %w", err)
+		return mail.SyncResult{}, err
 	}
 	var result mail.SyncResult
 	for _, data := range listed {
-		folder := mail.Folder{
-			Name:       data.Mailbox,
-			Delimiter:  data.Delim,
-			Special:    specialUse(data),
-			Selectable: !hasAttr(data, imap.MailboxAttrNoSelect),
+		result.Listed = append(result.Listed, classifyFolder(data, settings.ProviderKind))
+	}
+	var firstErr error
+	emitted := 0
+	countingEmit := func(fs mail.FolderSync) error {
+		if err := emit(fs); err != nil {
+			return err
 		}
-		if !folder.Selectable {
+		emitted++
+		return nil
+	}
+	for _, folder := range result.Listed {
+		if !folder.Selectable || folder.Excluded {
 			continue
 		}
-		folderSync, err := g.syncFolder(client, folder, cursors[folder.Name])
-		if err != nil {
-			return mail.SyncResult{}, err
+		if s.budgetExhausted() {
+			// Leave the rest for the next round; what emitted so
+			// far is committed by the caller.
+			result.Partial = true
+			break
 		}
-		result.Folders = append(result.Folders, folderSync)
+		partial, err := g.syncFolder(client, s, folder, cursors[folder.Name], countingEmit)
+		if partial {
+			result.Partial = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if s.ctx.Err() != nil && ctx.Err() == nil {
+			// Session budget spent. With progress committed this is
+			// a partial round, not a failure: the next round picks
+			// up at the new frontier. Without progress it stays an
+			// error so the worker backs off instead of hammering.
+			if emitted > 0 {
+				result.Partial = true
+				firstErr = nil
+			}
+			break
+		}
 	}
-	return result, nil
+	return result, firstErr
 }
 
-func (g *Generic) syncFolder(client *imapclient.Client, folder mail.Folder,
-	cursor mail.FolderCursor) (mail.FolderSync, error) {
-	out := mail.FolderSync{Folder: folder}
+// budgetExhausted reports whether the session is nearly out of its
+// time budget; starting another folder/batch would likely die
+// mid-fetch and lose that slice.
+func (s *session) budgetExhausted() bool {
+	deadline, ok := s.ctx.Deadline()
+	return ok && time.Until(deadline) < 2*time.Second
+}
+
+// syncFolder syncs one folder, emitting the complete present set
+// with the first envelope batch and partial-present batches after.
+// It reports whether envelopes remain for a later round.
+func (g *Generic) syncFolder(client *imapclient.Client, s *session, folder mail.Folder,
+	cursor mail.FolderCursor, emit func(mail.FolderSync) error) (bool, error) {
+	base := mail.FolderSync{Folder: folder}
 	sel, err := client.Select(folder.Name, &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil {
-		return out, fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder.Name, err)
+		return false, annotateSelectError(folder.Name, err)
 	}
-	out.UIDValidity = sel.UIDValidity
-	out.UIDNext = uint32(sel.UIDNext)
+	base.UIDValidity = sel.UIDValidity
+	base.UIDNext = uint32(sel.UIDNext)
 	if sel.NumMessages == 0 {
-		return out, nil
+		base.ServerTotal, base.ServerUnread = 0, 0
+		return false, emit(base)
 	}
 
-	// Present set + flags for every message: cheap, and it is what makes
-	// deletions and read-state changes reconcile.
+	// Present set + flags for every message: cheap, and it is what
+	// makes deletions, read-state and the true unread count
+	// reconcile even while older envelopes are still backfilling.
 	seqSet := imap.SeqSet{}
 	seqSet.AddRange(1, 0)
 	flagged, err := client.Fetch(seqSet, &imap.FetchOptions{UID: true, Flags: true}).Collect()
 	if err != nil {
-		return out, fmt.Errorf("IMAP 同步 %s 标志失败: %w", folder.Name, err)
+		return false, fmt.Errorf("IMAP 同步 %s 标志失败: %w", folder.Name, err)
 	}
 	present := map[uint32]mail.FlagState{}
 	for _, buf := range flagged {
@@ -124,42 +224,129 @@ func (g *Generic) syncFolder(client *imapclient.Client, folder mail.Folder,
 			}
 		}
 		present[state.UID] = state
-		out.Present = append(out.Present, state)
-	}
-
-	// New UIDs: everything on first sync / validity reset (capped to the
-	// newest), otherwise only past the stored maximum.
-	fresh := cursor.UIDValidity == 0 || cursor.UIDValidity != sel.UIDValidity
-	var newUIDs []uint32
-	for uid := range present {
-		if fresh || uid > cursor.MaxUID {
-			newUIDs = append(newUIDs, uid)
+		base.Present = append(base.Present, state)
+		if !state.Seen {
+			base.ServerUnread++
 		}
 	}
-	sort.Slice(newUIDs, func(i, j int) bool { return newUIDs[i] < newUIDs[j] })
-	if fresh && len(newUIDs) > maxInitialFetch {
-		newUIDs = newUIDs[len(newUIDs)-maxInitialFetch:]
+	base.ServerTotal = len(base.Present)
+	sort.Slice(base.Present, func(i, j int) bool { return base.Present[i].UID < base.Present[j].UID })
+
+	// Work slices, in priority order:
+	//  - fresh folder (first sync / validity reset): the newest
+	//    chunk; everything older is backfill for later rounds.
+	//  - otherwise: UIDs past the stored maximum (new arrivals,
+	//    ascending so a budget stop leaves a clean frontier), then
+	//    present UIDs below the stored minimum (older backfill,
+	//    descending from just under the frontier).
+	fresh := cursor.UIDValidity == 0 || cursor.UIDValidity != sel.UIDValidity
+	var newUIDs, backfillUIDs []uint32
+	for _, state := range base.Present {
+		switch {
+		case fresh:
+			newUIDs = append(newUIDs, state.UID)
+		case state.UID > cursor.MaxUID:
+			newUIDs = append(newUIDs, state.UID)
+		case cursor.MinUID > 0 && state.UID < cursor.MinUID:
+			backfillUIDs = append(backfillUIDs, state.UID)
+		}
 	}
-	if len(newUIDs) == 0 {
-		return out, nil
+	unsyncedOlder := len(backfillUIDs)
+	if fresh && len(newUIDs) > maxEnvelopesPerFolder {
+		unsyncedOlder = len(newUIDs) - maxEnvelopesPerFolder
+		newUIDs = newUIDs[len(newUIDs)-maxEnvelopesPerFolder:]
+	}
+	if len(newUIDs) > maxEnvelopesPerFolder {
+		newUIDs = newUIDs[:maxEnvelopesPerFolder]
+	}
+	// Backfill only once new arrivals are fully in this round;
+	// take the slice just below the stored frontier.
+	moreNew := false
+	{
+		total := 0
+		for _, state := range base.Present {
+			if !fresh && state.UID > cursor.MaxUID {
+				total++
+			}
+		}
+		moreNew = total > len(newUIDs)
+	}
+	if moreNew {
+		backfillUIDs = nil
+	} else if len(backfillUIDs) > maxEnvelopesPerFolder {
+		backfillUIDs = backfillUIDs[len(backfillUIDs)-maxEnvelopesPerFolder:]
+	}
+	remaining := unsyncedOlder - len(backfillUIDs)
+	if remaining < 0 {
+		remaining = 0
+	}
+	partial := moreNew || remaining > 0
+
+	emitBatch := func(uids []uint32, backfill bool, first bool) (bool, error) {
+		// Fetch in batches, emitting each; a budget stop between
+		// batches keeps the batches already emitted.
+		for start := 0; start < len(uids); start += envelopeBatchSize {
+			if start > 0 && s.budgetExhausted() {
+				return true, nil
+			}
+			end := min(start+envelopeBatchSize, len(uids))
+			batch := base
+			batch.New = nil
+			batch.Backfill = backfill
+			batch.Partial = partial || end < len(uids)
+			batch.UnsyncedOlder = remaining + (len(backfillUIDs) - fetchedBackfill(backfill, end))
+			if !first || start > 0 {
+				batch.Present = nil
+				batch.PresentPartial = true
+			}
+			uidSet := imap.UIDSet{}
+			for _, uid := range uids[start:end] {
+				uidSet.AddNum(imap.UID(uid))
+			}
+			buffers, err := client.Fetch(uidSet, &imap.FetchOptions{
+				UID: true, Flags: true, Envelope: true, InternalDate: true, RFC822Size: true,
+				BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+			}).Collect()
+			if err != nil {
+				return partial, fmt.Errorf("IMAP 拉取 %s 新邮件失败: %w", folder.Name, err)
+			}
+			for _, buf := range buffers {
+				batch.New = append(batch.New, messageFromBuffer(buf, present[uint32(buf.UID)]))
+			}
+			sort.Slice(batch.New, func(i, j int) bool { return batch.New[i].UID < batch.New[j].UID })
+			if err := emit(batch); err != nil {
+				return partial, err
+			}
+		}
+		return false, nil
 	}
 
-	uidSet := imap.UIDSet{}
-	for _, uid := range newUIDs {
-		uidSet.AddNum(imap.UID(uid))
+	if len(newUIDs) == 0 && len(backfillUIDs) == 0 {
+		base.UnsyncedOlder = remaining
+		base.Partial = partial
+		return partial, emit(base)
 	}
-	buffers, err := client.Fetch(uidSet, &imap.FetchOptions{
-		UID: true, Flags: true, Envelope: true, InternalDate: true, RFC822Size: true,
-		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
-	}).Collect()
+	stopped, err := emitBatch(newUIDs, false, true)
 	if err != nil {
-		return out, fmt.Errorf("IMAP 拉取 %s 新邮件失败: %w", folder.Name, err)
+		return partial || stopped, err
 	}
-	for _, buf := range buffers {
-		out.New = append(out.New, messageFromBuffer(buf, present[uint32(buf.UID)]))
+	if stopped {
+		return true, nil
 	}
-	sort.Slice(out.New, func(i, j int) bool { return out.New[i].UID < out.New[j].UID })
-	return out, nil
+	stopped, err = emitBatch(backfillUIDs, true, len(newUIDs) == 0)
+	if err != nil {
+		return partial || stopped, err
+	}
+	return partial || stopped, nil
+}
+
+// fetchedBackfill is how many backfill envelopes a batch ending at
+// end has landed (0 for new-arrival batches).
+func fetchedBackfill(backfill bool, end int) int {
+	if backfill {
+		return end
+	}
+	return 0
 }
 
 func messageFromBuffer(buf *imapclient.FetchMessageBuffer, flags mail.FlagState) mail.Message {
@@ -314,7 +501,7 @@ func (g *Generic) fetchOne(ctx context.Context, settings mail.Settings, secret s
 	defer func() { _ = client.Close() }()
 	defer func() { _ = client.Logout().Wait() }()
 	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		return nil, fmt.Errorf("IMAP 打开文件夹 %s 失败: %w", folder, err)
+		return nil, annotateSelectError(folder, err)
 	}
 	uidSet := imap.UIDSet{}
 	uidSet.AddNum(imap.UID(uid))
@@ -339,6 +526,10 @@ func (g *Generic) FetchBody(ctx context.Context, settings mail.Settings, secret 
 	if err != nil {
 		return mail.BodyContent{}, nil, err
 	}
+	return bodyFromBuffer(buf)
+}
+
+func bodyFromBuffer(buf *imapclient.FetchMessageBuffer) (mail.BodyContent, []mail.Attachment, error) {
 	var raw []byte
 	for _, section := range buf.BodySection {
 		raw = append(raw, section.Bytes...)
@@ -353,6 +544,65 @@ func (g *Generic) FetchBody(ctx context.Context, settings mail.Settings, secret 
 	return mail.BodyContent{Text: m.BodyText, RemoteImages: m.RemoteImages,
 			Links: m.Links, References: m.References, CcAddrs: m.CcAddrs},
 		m.Attachments, nil
+}
+
+// FetchBodies implements BatchFetcher: one login for the whole
+// batch, each folder selected once, bodies fetched one by one so a
+// single huge message does not balloon memory. A top-level error
+// means the connection itself failed; per-message failures ride in
+// BodyResult.Err.
+func (g *Generic) FetchBodies(ctx context.Context, settings mail.Settings, secret string,
+	requests []BodyRequest) ([]BodyResult, error) {
+	results := make([]BodyResult, len(requests))
+	for i, req := range requests {
+		results[i] = BodyResult{Folder: req.Folder, UID: req.UID}
+	}
+	if len(requests) == 0 {
+		return results, nil
+	}
+	// A batch of bodies legitimately takes longer than one
+	// envelope operation; give the session a batch-sized budget.
+	batch := *g
+	if batch.Timeout < 3*time.Minute {
+		batch.Timeout = 3 * time.Minute
+	}
+	client, s, err := batch.dialIMAP(ctx, settings, secret, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer s.close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = client.Logout().Wait() }()
+
+	selected := ""
+	for i, req := range requests {
+		if req.Folder != selected {
+			if _, err := client.Select(req.Folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+				results[i].Err = annotateSelectError(req.Folder, err)
+				selected = ""
+				continue
+			}
+			selected = req.Folder
+		}
+		uidSet := imap.UIDSet{}
+		uidSet.AddNum(imap.UID(req.UID))
+		buffers, err := client.Fetch(uidSet, &imap.FetchOptions{
+			UID:         true,
+			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+		}).Collect()
+		if err != nil {
+			// Connection-level failure: nothing after this is
+			// trustworthy either.
+			return results, fmt.Errorf("IMAP 拉取邮件正文失败: %w", err)
+		}
+		if len(buffers) == 0 {
+			results[i].Err = fmt.Errorf("邮件在服务器上不存在（可能已被删除）")
+			continue
+		}
+		body, attachments, err := bodyFromBuffer(buffers[0])
+		results[i].Body, results[i].Attachments, results[i].Err = body, attachments, err
+	}
+	return results, nil
 }
 
 // FetchAttachment implements Fetcher: BODY.PEEK[part] decoded per the
@@ -592,7 +842,7 @@ func (g *Generic) Watch(ctx context.Context, settings mail.Settings, secret stri
 		return ErrIdleUnsupported
 	}
 	if _, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		return fmt.Errorf("IMAP 打开收件箱失败: %w", err)
+		return annotateSelectError("INBOX", err)
 	}
 	idle, err := client.Idle()
 	if err != nil {

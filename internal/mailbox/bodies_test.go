@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/learningdog1/mailprune/internal/logging"
 	"github.com/learningdog1/mailprune/internal/mail"
@@ -65,6 +66,11 @@ func TestProgressiveBodyAndAttachmentDownload(t *testing.T) {
 
 	if err := svc.SyncAccount(ctx, account.ID); err != nil {
 		t.Fatalf("SyncAccount: %v", err)
+	}
+	// Backfill runs in the background now; wait for it to land.
+	deadline := time.Now().Add(5 * time.Second)
+	for syncer.bodyCalls < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if syncer.bodyCalls != 2 {
 		t.Fatalf("progressive body fetches = %d, want 2", syncer.bodyCalls)

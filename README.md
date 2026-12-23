@@ -26,8 +26,11 @@ scripts/build.sh            # 交叉编译 Windows/macOS/Linux 六个产物到 d
 # Windows 上也可用 scripts/build.ps1
 ```
 
-数据目录（数据库、`.secret.key` 密钥、附件、日志）位于系统用户数据目录下
-的 `data/`；备份请拷贝整个数据目录——丢了 `.secret.key` 等于丢凭据。
+数据目录（数据库、`.secret.key` 密钥、附件、日志）位于**可执行文件旁的
+`data/`**（不是系统用户数据目录）；备份请拷贝整个 `data/`——丢了
+`.secret.key` 等于丢凭据。若把程序放在只读位置（如 Program Files、
+`/Applications`），请改放到可写目录运行，或用环境变量
+`MAILPRUNE_DATA_DIR` 指定一个可写的数据目录。
 
 ## 添加账号
 
@@ -38,19 +41,24 @@ scripts/build.sh            # 交叉编译 Windows/macOS/Linux 六个产物到 d
 
 ### OAuth 登录需自备 client_id
 
-MailPrune 不内置任何 client secret；OAuth 用你自己注册的桌面应用
-client_id，授权走系统浏览器 + 本地回环回调（PKCE），refresh token
-加密保存在本机。
+MailPrune 不内置任何 client 凭据；OAuth 用你自己注册的桌面应用，
+授权走系统浏览器 + 本地回环回调（`http://127.0.0.1:<随机端口>/callback`，
+PKCE），refresh token 加密保存在本机。Google 的桌面应用还要求
+client_secret（它对已安装应用并非机密，但 token 交换/刷新必须带上）；
+MailPrune 同样加密保存它。Outlook 是公共客户端，无需 secret。
 
 **Google（Gmail）**
 
 1. 打开 [Google Cloud Console](https://console.cloud.google.com/)，
-   新建项目 → 启用 **Gmail API**。
+   新建项目（无需启用任何 API，IMAP/SMTP 不走 Gmail API）。
 2. 「API 和服务 → OAuth 同意屏幕」：用户类型选外部，填应用名与邮箱；
-   测试阶段把自己的邮箱加入测试用户（或发布应用）。
+   测试阶段把自己的邮箱加入测试用户。注意：同意屏幕处于**测试状态**
+   时 refresh token **7 天过期**，需每周重新授权；把应用发布为正式
+   状态可免除（个人自用发布可能需要 Google 审核）。
 3. 「凭据 → 创建凭据 → OAuth 客户端 ID」：应用类型选**桌面应用**，
-   复制生成的 client_id（形如 `xxxx.apps.googleusercontent.com`）。
-4. 在 MailPrune 添加账号选 Gmail，填邮箱与 client_id，
+   复制生成的 client_id（形如 `xxxx.apps.googleusercontent.com`）
+   与 client_secret。
+4. 在 MailPrune 添加账号选 Gmail，填邮箱、client_id 与 client_secret，
    点「OAuth 登录并保存」，在浏览器完成授权。
    所需 scope：`https://mail.google.com/`（IMAP/SMTP 读写）。
 
@@ -58,7 +66,8 @@ client_id，授权走系统浏览器 + 本地回环回调（PKCE），refresh to
 
 1. 打开 [Microsoft Entra 管理中心](https://entra.microsoft.com/) →
    应用注册 → 新注册：受支持账户类型选「任何组织目录和个人账户」，
-   重定向 URI 平台选**公共客户端/本机**，填 `http://localhost`。
+   重定向 URI 平台选**公共客户端/本机**，填 `http://127.0.0.1/callback`
+   （与程序实际回调一致，端口随机、回环地址任意端口均可）。
 2. 「API 权限」添加委派权限：
    `IMAP.AccessAsUser.All`、`SMTP.Send`（Office 365 Exchange Online），
    以及 `offline_access`。
@@ -66,8 +75,15 @@ client_id，授权走系统浏览器 + 本地回环回调（PKCE），refresh to
 4. 复制「应用程序(客户端) ID」，在 MailPrune 选 Outlook 填入，
    点「OAuth 登录并保存」。
 
-授权失效时（改密码、撤销授权）同步状态会明示「OAuth 授权失效」，
-在账号管理里点「重新授权」即可，不会静默降级。
+授权失效时（改密码、撤销授权、Google 测试状态 7 天到期）同步状态会
+明示「OAuth 授权失效」，在账号管理里点「重新授权」即可（Gmail 旧账号
+首次重新授权时需补填 client_secret），不会静默降级。网络/服务器暂时
+故障只报同步失败并自动退避重试，不会误报授权失效。
+
+163/126 邮箱要求客户端先发送 ID 握手，MailPrune 会自动发送（隐式
+TLS 993）；手动配置企业邮时 IMAP/SMTP 安全模式可分别选 TLS/STARTTLS
+（如 143/587）。大邮箱首次同步只拉最新 500 封/夹，更早邮件在后台
+渐进回补，未读数按服务器总数显示，列表可「加载更多」。
 
 ## 安全边界
 

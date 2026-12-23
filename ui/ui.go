@@ -40,6 +40,8 @@ type uiState struct {
 	selectedSpec  mail.SpecialUse
 	selectedFold  int64
 	messages      []store.Message
+	// listLimit grows by pageSize on 加载更多; reset on view change.
+	listLimit     int
 	selectedMsg   int64
 	detail        *store.Message
 	detailOpen    bool // narrow window: detail replaces list
@@ -95,31 +97,35 @@ type uiState struct {
 	confirmRetry   int64
 
 	// Add-account form.
-	showForm      bool
-	presetName    string
-	appliedPreset string
-	email         string
-	displayName   string
-	secret        string
-	showSecret    bool
-	imapHost      string
-	imapPort      string
-	imapSecurity  mail.Security
-	smtpHost      string
-	smtpPort      string
-	smtpSecurity  mail.Security
-	authKind      mail.AuthKind
-	busy          bool
-	oauthClientID string
-	notifyBanner  string
-	formErr       string
-	formOK        string
-	formFolders   []mail.Folder
+	showForm          bool
+	presetName        string
+	appliedPreset     string
+	email             string
+	displayName       string
+	secret            string
+	showSecret        bool
+	imapHost          string
+	imapPort          string
+	imapSecurity      mail.Security
+	smtpHost          string
+	smtpPort          string
+	smtpSecurity      mail.Security
+	authKind          mail.AuthKind
+	busy              bool
+	oauthClientID     string
+	oauthClientSecret string
+	// reauthSecret is typed in account management when an OAuth
+	// account needs re-authorization with a client_secret.
+	reauthSecret string
+	notifyBanner string
+	formErr      string
+	formOK       string
+	formFolders  []mail.Folder
 }
 
 func newUIState(a *app.App) *uiState {
 	s := &uiState{app: a, presetName: "Gmail", imapPort: "993", smtpPort: "465",
-		selectedSpec: mail.SpecialInbox}
+		selectedSpec: mail.SpecialInbox, listLimit: pageSize}
 	s.applyPreset("Gmail")
 	// New-mail alerts: system notification (unless quiet hours) plus an
 	// in-window banner and the unread badge, always.
@@ -143,9 +149,18 @@ func newUIState(a *app.App) *uiState {
 			apply()
 		}
 	}
+	// Background body backfill landed: refresh snippets in place.
+	a.Mailbox.OnBodiesBackfilled = func(accountID int64) {
+		if s.win != nil {
+			s.win.Update(func() { s.refresh() })
+		}
+	}
 	s.refresh()
 	return s
 }
+
+// pageSize is the message-list page; 加载更多 grows the limit.
+const pageSize = 200
 
 // refresh reloads accounts/folders/messages from the local store,
 // preserving the selected message when it still exists.
@@ -192,7 +207,7 @@ func (s *uiState) refresh() {
 	if strings.TrimSpace(s.searchApplied) != "" {
 		query := store.SearchQuery{
 			Text: s.searchApplied, AccountID: s.viewAccountID,
-			HasAttachments: s.filterAttach, Limit: 200,
+			HasAttachments: s.filterAttach, Limit: s.pageLimit(),
 		}
 		if s.viewAccountID == 0 {
 			query.Special = s.selectedSpec
@@ -204,7 +219,7 @@ func (s *uiState) refresh() {
 		}
 		messages, err = s.app.Mailbox.Search(ctx, query)
 	} else {
-		messages, err = s.app.Mailbox.Messages(ctx, s.viewAccountID, s.selectedFold, s.selectedSpec)
+		messages, err = s.app.Mailbox.MessagesPage(ctx, s.viewAccountID, s.selectedFold, s.selectedSpec, s.pageLimit(), 0)
 	}
 	if err != nil {
 		s.loadErr = err.Error()
@@ -284,6 +299,13 @@ func (s *uiState) accountView(id int64) *mailbox.AccountView {
 	return nil
 }
 
+func (s *uiState) pageLimit() int {
+	if s.listLimit < pageSize {
+		return pageSize
+	}
+	return s.listLimit
+}
+
 func (s *uiState) totalUnread() int {
 	n := 0
 	for _, a := range s.accounts {
@@ -293,6 +315,7 @@ func (s *uiState) totalUnread() int {
 }
 
 func (s *uiState) selectView(accountID int64) {
+	s.listLimit = pageSize
 	s.viewAccountID = accountID
 	s.switcherOpen = false
 	s.checked = map[int64]bool{}
@@ -307,6 +330,7 @@ func (s *uiState) selectView(accountID int64) {
 }
 
 func (s *uiState) selectFolder(f store.Folder) {
+	s.listLimit = pageSize
 	s.checked = map[int64]bool{}
 	s.selectedSpec = f.Folder.Special
 	s.selectedFold = f.ID
@@ -370,12 +394,24 @@ func (s *uiState) syncNow() {
 		err := s.app.Mailbox.SyncAll(context.Background())
 		apply := func() {
 			s.syncing = false
+			s.refresh()
 			if err != nil {
 				s.note = "同步失败：" + err.Error()
-			} else {
+				return
+			}
+			partial, unsynced := false, 0
+			for _, v := range s.accounts {
+				partial = partial || v.Status.Partial
+				unsynced += v.Status.UnsyncedOlder
+			}
+			switch {
+			case unsynced > 0:
+				s.note = fmt.Sprintf("已同步最新邮件 · 还有 %d 封更早邮件后台回补中", unsynced)
+			case partial:
+				s.note = "部分同步，剩余邮件后台继续拉取"
+			default:
 				s.note = "已同步 · " + time.Now().Format("15:04")
 			}
-			s.refresh()
 		}
 		if s.win != nil {
 			s.win.Update(apply)
@@ -541,6 +577,7 @@ func (s *uiState) header(c *gui.Context) {
 		components.TextBox(c, &s.search, components.TextBoxOptions{}).
 			Width(220).Placeholder(placeholder)
 		if components.Button(c, "搜索", components.ButtonSecondary).Clicked() {
+			s.listLimit = pageSize
 			s.searchApplied = strings.TrimSpace(s.search)
 			s.selectedMsg = 0
 			s.detail = nil
@@ -548,6 +585,7 @@ func (s *uiState) header(c *gui.Context) {
 		}
 		if s.searchApplied != "" {
 			if components.Button(c, "清除", components.ButtonSecondary).Clicked() {
+				s.listLimit = pageSize
 				s.search, s.searchApplied = "", ""
 				s.refresh()
 			}
@@ -621,6 +659,12 @@ func (s *uiState) syncStatusLine() string {
 	}
 	switch v.Status.State {
 	case mailbox.SyncOK:
+		if v.Status.UnsyncedOlder > 0 {
+			return fmt.Sprintf("● 已同步 · 还有 %d 封更早邮件回补中", v.Status.UnsyncedOlder)
+		}
+		if v.Status.Partial {
+			return "● 部分同步，继续拉取中…"
+		}
 		return "● 已同步 · " + fmtTime(v.Status.LastSyncAt)
 	case mailbox.SyncRunning:
 		return "● 同步中…"
@@ -841,7 +885,11 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 			if s.showPending {
 				count = len(s.pendingOps)
 			}
-			gui.Text(c, fmt.Sprintf("%d 封", count)).
+			countLabel := fmt.Sprintf("%d 封", count)
+			if total := s.selectedFolderTotal(); total > count && !s.showOutbox && !s.showPending {
+				countLabel = fmt.Sprintf("已加载 %d / 共 %d 封", count, total)
+			}
+			gui.Text(c, countLabel).
 				FontSize(11).TextColor(t.TextMuted)
 			gui.Spacer(c)
 			if !s.showOutbox && !s.showPending && s.pendingDelete == 0 {
@@ -890,14 +938,52 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 			})
 			return
 		}
+		if unsynced := s.selectedUnsyncedOlder(); unsynced > 0 && s.searchApplied == "" {
+			gui.Text(c, fmt.Sprintf("还有 %d 封更早邮件未同步，后台回补中", unsynced)).
+				FontSize(11).TextColor(t.TextMuted).Padding(0, 16, 6, 16)
+		}
 		gui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			gui.Column(c).FillWidth().Children(func() {
 				for _, m := range messages {
 					s.messageRow(c, m)
 				}
+				if len(messages) >= s.pageLimit() {
+					gui.Row(c).FillWidth().Padding(10, 16).Children(func() {
+						if components.Button(c, "加载更多", components.ButtonSecondary).Clicked() {
+							s.listLimit = s.pageLimit() + pageSize
+							s.refresh()
+						}
+					})
+				}
 			})
 		})
 	})
+}
+
+// selectedFolderTotal is the server-reported total for the current
+// view (0 when unknown), so the list can say 已加载 X / 共 Y.
+func (s *uiState) selectedFolderTotal() int {
+	for _, f := range s.folders {
+		if s.viewAccountID == 0 && f.Folder.Special == s.selectedSpec {
+			return f.Total
+		}
+		if s.viewAccountID != 0 && f.ID == s.selectedFold {
+			return f.Total
+		}
+	}
+	return 0
+}
+
+func (s *uiState) selectedUnsyncedOlder() int {
+	for _, f := range s.folders {
+		if s.viewAccountID == 0 && f.Folder.Special == s.selectedSpec {
+			return f.UnsyncedOlder
+		}
+		if s.viewAccountID != 0 && f.ID == s.selectedFold {
+			return f.UnsyncedOlder
+		}
+	}
+	return 0
 }
 
 // searchFilters is the filter row under the list title while searching:
@@ -1029,9 +1115,18 @@ func (s *uiState) accountManagement(c *gui.Context) {
 						TextColor(t.TextMuted).SingleLine()
 				})
 				if v.Status.NeedsReauth {
+					components.TextBox(c, &s.reauthSecret, components.TextBoxOptions{}).
+						Width(180).Placeholder("client_secret（如需）")
 					if components.Button(c, "重新授权", components.ButtonPrimary).Clicked() {
 						s.reauthorize(v.Account.ID)
 					}
+				}
+				enableLabel := "停用同步"
+				if !v.Account.Enabled {
+					enableLabel = "启用同步"
+				}
+				if components.Button(c, enableLabel, components.ButtonSecondary).Clicked() {
+					s.toggleAccountEnabled(v)
 				}
 				if s.pendingDelete == v.Account.ID {
 					if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
@@ -1052,6 +1147,32 @@ func (s *uiState) accountManagement(c *gui.Context) {
 		if components.Button(c, "返回邮件", components.ButtonSecondary).Clicked() {
 			s.pendingDelete = 0
 			s.refresh()
+		}
+	})
+}
+
+// toggleAccountEnabled flips an account's enabled flag through
+// UpdateAccount (re-enabling re-tests the connection; disabling
+// stops the worker immediately and always succeeds).
+func (s *uiState) toggleAccountEnabled(v mailbox.AccountView) {
+	enabled := !v.Account.Enabled
+	input := mailbox.AccountInput{Settings: v.Account.Settings}
+	s.runAsync(func() {
+		_, err := s.app.Mailbox.UpdateAccount(context.Background(), v.Account.ID, input, enabled)
+		apply := func() {
+			if err != nil {
+				s.note = "更新账号失败：" + err.Error()
+			} else if enabled {
+				s.note = "已启用同步"
+			} else {
+				s.note = "已停用同步"
+			}
+			s.refresh()
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
 		}
 	})
 }
@@ -1291,10 +1412,19 @@ func (s *uiState) applyPreset(name string) {
 	}
 }
 
-func (s *uiState) input() mailbox.AccountInput {
+// input builds the form value; port parse errors surface instead of
+// silently becoming 0 (which used to fall back to preset ports and
+// test the wrong server).
+func (s *uiState) input() (mailbox.AccountInput, error) {
 	kind, _ := s.preset()
-	imapPort, _ := strconv.Atoi(s.imapPort)
-	smtpPort, _ := strconv.Atoi(s.smtpPort)
+	imapPort, err := parsePort("IMAP", s.imapPort)
+	if err != nil {
+		return mailbox.AccountInput{}, err
+	}
+	smtpPort, err := parsePort("SMTP", s.smtpPort)
+	if err != nil {
+		return mailbox.AccountInput{}, err
+	}
 	settings := mail.Settings{
 		Email: strings.TrimSpace(s.email), DisplayName: strings.TrimSpace(s.displayName),
 		ProviderKind: kind,
@@ -1302,15 +1432,27 @@ func (s *uiState) input() mailbox.AccountInput {
 		SMTPHost: strings.TrimSpace(s.smtpHost), SMTPPort: smtpPort, SMTPSecurity: s.smtpSecurity,
 		AuthKind: s.authKind,
 	}
-	return mailbox.AccountInput{Settings: settings, Secret: s.secret}
+	return mailbox.AccountInput{Settings: settings, Secret: s.secret}, nil
+}
+
+func parsePort(label, text string) (int, error) {
+	port, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%s 端口不正确：%q（须为 1–65535 的数字）", label, text)
+	}
+	return port, nil
 }
 
 func (s *uiState) testConnection() {
 	if s.busy {
 		return
 	}
+	input, err := s.input()
+	if err != nil {
+		s.formErr = err.Error()
+		return
+	}
 	s.busy, s.formErr, s.formOK, s.formFolders = true, "", "", nil
-	input := s.input()
 	s.runAsync(func() {
 		result, err := s.app.Mailbox.TestConnection(context.Background(), input)
 		apply := func() {
@@ -1334,8 +1476,12 @@ func (s *uiState) saveAccount() {
 	if s.busy {
 		return
 	}
+	input, err := s.input()
+	if err != nil {
+		s.formErr = err.Error()
+		return
+	}
 	s.busy, s.formErr, s.formOK = true, "", ""
-	input := s.input()
 	s.runAsync(func() {
 		account, result, err := s.app.Mailbox.AddAccount(context.Background(), input)
 		apply := func() {
@@ -1438,11 +1584,35 @@ func (s *uiState) accountForm(c *gui.Context) {
 			})
 		})
 
+		// Security mode per protocol: presets fill these, manual /
+		// enterprise servers often need STARTTLS on 587/143.
+		gui.Row(c).FillWidth().Gap(10).Children(func() {
+			gui.Column(c).Grow(1).Children(func() {
+				field(c, "IMAP 安全模式", func() {
+					securityPicker(c, &s.imapSecurity)
+				})
+			})
+			gui.Column(c).Grow(1).Children(func() {
+				field(c, "SMTP 安全模式", func() {
+					securityPicker(c, &s.smtpSecurity)
+				})
+			})
+		})
+
 		if kind, _ := s.preset(); s.app.Mailbox.OAuthSupported(kind) {
 			field(c, "OAuth client_id（自备，注册方法见 README）", func() {
 				components.TextBox(c, &s.oauthClientID, components.TextBoxOptions{}).
 					FillWidth().Placeholder("xxxx.apps.googleusercontent.com / 应用 ID")
 			})
+			if s.app.Mailbox.OAuthClientSecretRequired(kind) {
+				field(c, "OAuth client_secret（桌面应用的 secret 非机密，仍加密存本机）", func() {
+					components.TextBox(c, &s.oauthClientSecret, components.TextBoxOptions{}).
+						FillWidth().Placeholder("注册桌面应用时与 client_id 一起生成")
+				})
+			} else {
+				gui.Text(c, "该服务商为公共客户端 OAuth，无需 client_secret。").
+					FontSize(12).TextColor(t.TextMuted)
+			}
 			oauthLabel := "OAuth 登录并保存"
 			if s.busy {
 				oauthLabel = "等待浏览器授权…"
@@ -1490,6 +1660,28 @@ func (s *uiState) accountForm(c *gui.Context) {
 	})
 }
 
+// securityPicker is a TLS / STARTTLS toggle pair. Plaintext is not
+// an option.
+func securityPicker(c *gui.Context, value *mail.Security) {
+	gui.Row(c).Gap(6).Children(func() {
+		for _, option := range []struct {
+			label string
+			mode  mail.Security
+		}{{"TLS（隐式）", mail.SecurityTLS}, {"STARTTLS", mail.SecurityStartTLS}} {
+			option := option
+			label := option.label
+			style := components.ButtonSecondary
+			if *value == option.mode {
+				label = "✓ " + label
+				style = components.ButtonPrimary
+			}
+			if components.Button(c, label, style).Clicked() {
+				*value = option.mode
+			}
+		}
+	})
+}
+
 func field(c *gui.Context, label string, build func()) {
 	gui.Column(c).Gap(4).Children(func() {
 		gui.Text(c, label).FontSize(13).Bold()
@@ -1518,12 +1710,17 @@ func (s *uiState) saveOAuthAccount() {
 	if s.busy {
 		return
 	}
+	input, err := s.input()
+	if err != nil {
+		s.formErr = err.Error()
+		return
+	}
 	s.busy, s.formErr, s.formOK = true, "", ""
-	input := s.input()
 	clientID := strings.TrimSpace(s.oauthClientID)
+	clientSecret := strings.TrimSpace(s.oauthClientSecret)
 	s.runAsync(func() {
 		account, result, err := s.app.Mailbox.AddOAuthAccount(
-			context.Background(), input, clientID)
+			context.Background(), input, clientID, clientSecret)
 		apply := func() {
 			s.busy = false
 			if err != nil {
@@ -1531,6 +1728,7 @@ func (s *uiState) saveOAuthAccount() {
 				return
 			}
 			s.formFolders = result.Folders
+			s.oauthClientSecret = ""
 			s.formOK = "OAuth 账号已保存"
 			s.showForm = false
 			s.viewAccountID = account.ID
@@ -1549,7 +1747,7 @@ func (s *uiState) saveOAuthAccount() {
 // reusing its stored client_id.
 func (s *uiState) reauthorize(accountID int64) {
 	s.runAsync(func() {
-		err := s.app.Mailbox.ReauthorizeOAuth(context.Background(), accountID, "")
+		err := s.app.Mailbox.ReauthorizeOAuth(context.Background(), accountID, "", strings.TrimSpace(s.reauthSecret))
 		apply := func() {
 			if err != nil {
 				s.note = "重新授权失败：" + err.Error()

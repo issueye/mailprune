@@ -13,10 +13,14 @@ import (
 	"github.com/learningdog1/mailprune/internal/store"
 )
 
-// progressiveBodyBatch bounds how many bodies one sync round backfills
-// in the background, newest first. Opening a message fetches its body
-// immediately regardless of the batch.
-const progressiveBodyBatch = 50
+// progressiveBodyBatch bounds how many bodies one backfill round
+// fetches (over one connection when the adapter supports it),
+// newest first; progressiveBodyRounds bounds one background launch.
+// Opening a message fetches its body immediately regardless.
+const (
+	progressiveBodyBatch  = 50
+	progressiveBodyRounds = 4
+)
 
 func (s *Service) fetcher() (provider.Fetcher, error) {
 	fetcher, ok := s.syncer.(provider.Fetcher)
@@ -61,6 +65,12 @@ func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.Body
 	}
 	body, attachments, err := fetcher.FetchBody(ctx, account.Settings, secret,
 		ref.FolderName, ref.UID)
+	if err != nil && s.handleAuthFailure(ctx, accountID, err) {
+		if fresh, credErr := s.credential(ctx, accountID); credErr == nil {
+			body, attachments, err = fetcher.FetchBody(ctx, account.Settings, fresh,
+				ref.FolderName, ref.UID)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -73,25 +83,122 @@ func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.Body
 	return nil
 }
 
-// backfillBodies progressively fetches missing bodies after a sync
-// round. Failures are logged, not fatal: the envelope sync already
-// succeeded and the next round (or opening the mail) retries.
-func (s *Service) backfillBodies(ctx context.Context, accountID int64) {
-	refs, err := s.store.PendingBodies(accountID, progressiveBodyBatch)
-	if err != nil {
-		s.log.Warn("Pending bodies", map[string]any{"error": err.Error()})
+// startBackfill launches progressive body backfill in the
+// background (one launch per account at a time), so neither IDLE
+// nor a manual sync waits on body downloads.
+func (s *Service) startBackfill(ctx context.Context, accountID int64) {
+	s.mu.Lock()
+	if s.backfillRunning == nil {
+		s.backfillRunning = map[int64]bool{}
+	}
+	if s.backfillRunning[accountID] {
+		s.mu.Unlock()
 		return
 	}
+	s.backfillRunning[accountID] = true
+	s.mu.Unlock()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.backfillRunning, accountID)
+			s.mu.Unlock()
+		}()
+		if s.backfillBodies(ctx, accountID) > 0 && s.OnBodiesBackfilled != nil {
+			s.OnBodiesBackfilled(accountID)
+		}
+	}()
+}
+
+// backfillBodies progressively fetches missing bodies, newest
+// first, reusing one connection per batch when the adapter
+// supports it. Failures are logged, not fatal: the envelope sync
+// already succeeded and the next round (or opening the mail)
+// retries. Returns how many bodies landed.
+func (s *Service) backfillBodies(ctx context.Context, accountID int64) int {
+	landed := 0
+	for round := 0; round < progressiveBodyRounds; round++ {
+		if ctx.Err() != nil {
+			return landed
+		}
+		refs, err := s.store.PendingBodies(accountID, progressiveBodyBatch)
+		if err != nil {
+			s.log.Warn("Pending bodies", map[string]any{"error": err.Error()})
+			return landed
+		}
+		if len(refs) == 0 {
+			return landed
+		}
+		n, err := s.backfillBatch(ctx, accountID, refs)
+		landed += n
+		if err != nil {
+			s.log.Warn("Body backfill stopped", map[string]any{"error": err.Error()})
+			return landed
+		}
+		if n == 0 {
+			return landed
+		}
+	}
+	return landed
+}
+
+func (s *Service) backfillBatch(ctx context.Context, accountID int64, refs []store.BodyRef) (int, error) {
+	if batcher, ok := s.syncer.(provider.BatchFetcher); ok && batcher != nil {
+		return s.backfillBatchConnected(ctx, accountID, refs, batcher)
+	}
+	landed := 0
 	for _, ref := range refs {
 		if ctx.Err() != nil {
-			return
+			return landed, ctx.Err()
 		}
 		if err := s.fetchBody(ctx, accountID, ref); err != nil {
 			s.log.Warn("Body fetch failed", map[string]any{
 				"folder": ref.FolderName, "uid": ref.UID, "error": err.Error()})
-			return // likely offline/auth: stop hammering, next round retries
+			return landed, err // likely offline/auth: stop hammering
+		}
+		landed++
+	}
+	return landed, nil
+}
+
+// backfillBatchConnected fetches one batch over a single login.
+func (s *Service) backfillBatchConnected(ctx context.Context, accountID int64,
+	refs []store.BodyRef, batcher provider.BatchFetcher) (int, error) {
+	account, err := s.store.GetAccount(accountID)
+	if err != nil {
+		return 0, err
+	}
+	secret, err := s.credential(ctx, accountID)
+	if err != nil {
+		return 0, err
+	}
+	requests := make([]provider.BodyRequest, len(refs))
+	for i, ref := range refs {
+		requests[i] = provider.BodyRequest{Folder: ref.FolderName, UID: ref.UID}
+	}
+	results, err := batcher.FetchBodies(ctx, account.Settings, secret, requests)
+	if err != nil && s.handleAuthFailure(ctx, accountID, err) {
+		if fresh, credErr := s.credential(ctx, accountID); credErr == nil {
+			results, err = batcher.FetchBodies(ctx, account.Settings, fresh, requests)
 		}
 	}
+	landed := 0
+	for i, result := range results {
+		if i >= len(refs) {
+			break
+		}
+		if result.Err != nil {
+			s.log.Warn("Body fetch failed", map[string]any{
+				"folder": result.Folder, "uid": result.UID, "error": result.Err.Error()})
+			continue
+		}
+		candidates, _ := s.store.MessageAttachmentPaths(refs[i].MessageID)
+		if err := s.store.SaveBody(refs[i].MessageID, result.Body, result.Attachments); err != nil {
+			return landed, err
+		}
+		s.pruneAttachmentFiles(candidates)
+		landed++
+	}
+	return landed, err
 }
 
 // SetImagesAllowed records the per-message remote-image choice. The
@@ -156,6 +263,13 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (s
 	data, err := fetcher.FetchAttachment(ctx, account.Settings, secret,
 		message.FolderName, message.Message.UID,
 		attachment.Meta.PartID, attachment.Meta.Encoding)
+	if err != nil && s.handleAuthFailure(ctx, message.AccountID, err) {
+		if fresh, credErr := s.credential(ctx, message.AccountID); credErr == nil {
+			data, err = fetcher.FetchAttachment(ctx, account.Settings, fresh,
+				message.FolderName, message.Message.UID,
+				attachment.Meta.PartID, attachment.Meta.Encoding)
+		}
+	}
 	if err != nil {
 		return store.Attachment{}, err
 	}

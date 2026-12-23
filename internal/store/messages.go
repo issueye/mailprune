@@ -21,8 +21,16 @@ type Folder struct {
 	LastSyncAt  int64
 	SyncState   string // never | syncing | ok | failed
 	SyncError   string
-	Unread      int
-	Total       int
+	// Unread/Total are the effective counts: the server's counts
+	// once synced (they include older mail past the initial-fetch
+	// cap), local row counts before the first sync.
+	Unread int
+	Total  int
+	// ServerTotal/ServerUnread are the last server-reported counts;
+	// UnsyncedOlder is how many older messages are not stored yet.
+	ServerTotal   int
+	ServerUnread  int
+	UnsyncedOlder int
 }
 
 // Message is one stored message with its account/folder identity, which
@@ -58,10 +66,7 @@ func (s *Store) UpsertFolder(accountID int64, folder mail.Folder) (Folder, error
 }
 
 func (s *Store) folderByName(accountID int64, name string) (Folder, error) {
-	row := s.db.QueryRow(`SELECT f.id, f.account_id, f.name, f.delimiter, f.special,
-		f.selectable, f.uid_validity, f.uid_next, f.last_sync_at, f.sync_state, f.sync_error,
-		(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id AND m.seen=0),
-		(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id)
+	row := s.db.QueryRow(`SELECT `+folderColumns+`
 		FROM folders f WHERE f.account_id=? AND f.name=?`, accountID, name)
 	return scanFolder(row)
 }
@@ -70,9 +75,10 @@ func scanFolder(row interface{ Scan(...any) error }) (Folder, error) {
 	var f Folder
 	var delim string
 	var selectable int
+	var localUnread, localTotal int
 	err := row.Scan(&f.ID, &f.AccountID, &f.Folder.Name, &delim, &f.Folder.Special,
 		&selectable, &f.UIDValidity, &f.UIDNext, &f.LastSyncAt, &f.SyncState, &f.SyncError,
-		&f.Unread, &f.Total)
+		&localUnread, &localTotal, &f.ServerTotal, &f.ServerUnread, &f.UnsyncedOlder)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Folder{}, ErrNotFound
 	}
@@ -83,13 +89,21 @@ func scanFolder(row interface{ Scan(...any) error }) (Folder, error) {
 		f.Folder.Delimiter = []rune(delim)[0]
 	}
 	f.Folder.Selectable = selectable != 0
+	// Effective counts: server truth once a sync has reported it
+	// (local rows may be only the newest slice), local rows before.
+	if f.LastSyncAt > 0 {
+		f.Unread, f.Total = f.ServerUnread, f.ServerTotal
+	} else {
+		f.Unread, f.Total = localUnread, localTotal
+	}
 	return f, nil
 }
 
 const folderColumns = `f.id, f.account_id, f.name, f.delimiter, f.special,
 	f.selectable, f.uid_validity, f.uid_next, f.last_sync_at, f.sync_state, f.sync_error,
 	(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id AND m.seen=0),
-	(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id)`
+	(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id),
+	f.server_total, f.server_unread, f.unsynced_older`
 
 // ListFolders returns an account's folders, inbox first then by name.
 func (s *Store) ListFolders(accountID int64) ([]Folder, error) {
@@ -111,27 +125,36 @@ func (s *Store) ListFolders(accountID int64) ([]Folder, error) {
 }
 
 // UnifiedFolders aggregates folder counts by special use across accounts
-// for the unified view's folder list.
+// for the unified view's folder list. Counts are the effective
+// (server-reported once synced) per-folder counts, summed in Go so
+// the initial-fetch cap never under-reports unread.
 func (s *Store) UnifiedFolders() ([]Folder, error) {
-	rows, err := s.db.Query(`SELECT f.special,
-		(SELECT COUNT(*) FROM messages m JOIN folders mf ON mf.id=m.folder_id
-			WHERE mf.special=f.special AND m.seen=0),
-		(SELECT COUNT(*) FROM messages m JOIN folders mf ON mf.id=m.folder_id
-			WHERE mf.special=f.special)
-		FROM folders f WHERE f.special != '' GROUP BY f.special`)
+	rows, err := s.db.Query(`SELECT ` + folderColumns + ` FROM folders f
+		WHERE f.special != ''`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	bySpecial := map[mail.SpecialUse]Folder{}
+	bySpecial := map[mail.SpecialUse]*Folder{}
 	for rows.Next() {
-		var f Folder
-		if err := rows.Scan(&f.Folder.Special, &f.Unread, &f.Total); err != nil {
+		f, err := scanFolder(rows)
+		if err != nil {
 			return nil, err
 		}
-		f.Folder.Name = string(f.Folder.Special)
-		f.Folder.Selectable = true
-		bySpecial[f.Folder.Special] = f
+		agg, ok := bySpecial[f.Folder.Special]
+		if !ok {
+			agg = &Folder{Folder: mail.Folder{
+				Name: string(f.Folder.Special), Special: f.Folder.Special, Selectable: true}}
+			bySpecial[f.Folder.Special] = agg
+		}
+		agg.Unread += f.Unread
+		agg.Total += f.Total
+		agg.ServerTotal += f.ServerTotal
+		agg.ServerUnread += f.ServerUnread
+		agg.UnsyncedOlder += f.UnsyncedOlder
+		if f.LastSyncAt > agg.LastSyncAt {
+			agg.LastSyncAt = f.LastSyncAt
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -141,7 +164,7 @@ func (s *Store) UnifiedFolders() ([]Folder, error) {
 	out := []Folder{}
 	for _, special := range order {
 		if f, ok := bySpecial[special]; ok {
-			out = append(out, f)
+			out = append(out, *f)
 		} else if special == mail.SpecialInbox {
 			out = append(out, Folder{Folder: mail.Folder{
 				Name: string(special), Special: special, Selectable: true}})
@@ -153,7 +176,9 @@ func (s *Store) UnifiedFolders() ([]Folder, error) {
 // FolderCursors returns what sync already knows per folder name.
 func (s *Store) FolderCursors(accountID int64) (map[string]mail.FolderCursor, error) {
 	rows, err := s.db.Query(`SELECT f.name, f.uid_validity,
-		COALESCE((SELECT MAX(m.uid) FROM messages m WHERE m.folder_id=f.id), 0)
+		COALESCE((SELECT MAX(m.uid) FROM messages m WHERE m.folder_id=f.id), 0),
+		COALESCE((SELECT MIN(m.uid) FROM messages m WHERE m.folder_id=f.id), 0),
+		(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id)
 		FROM folders f WHERE f.account_id=?`, accountID)
 	if err != nil {
 		return nil, err
@@ -163,7 +188,8 @@ func (s *Store) FolderCursors(accountID int64) (map[string]mail.FolderCursor, er
 	for rows.Next() {
 		var name string
 		var cursor mail.FolderCursor
-		if err := rows.Scan(&name, &cursor.UIDValidity, &cursor.MaxUID); err != nil {
+		if err := rows.Scan(&name, &cursor.UIDValidity, &cursor.MaxUID,
+			&cursor.MinUID, &cursor.Stored); err != nil {
 			return nil, err
 		}
 		out[name] = cursor
@@ -365,7 +391,11 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 			return fmt.Errorf("store: update flags uid %d: %w", flag.UID, err)
 		}
 	}
-	if len(present) == 0 {
+	// A partial present set (a later envelope batch) deletes
+	// nothing: absence there means "not in this batch", not gone.
+	if sync.PresentPartial {
+		// fall through to the counts stamp below
+	} else if len(present) == 0 {
 		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN
 			(SELECT id FROM messages WHERE folder_id=?)`, folderID); err != nil {
 			return err
@@ -387,12 +417,43 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		}
 	}
 
-	if _, err := tx.Exec(`UPDATE folders SET
-		uid_validity=CASE WHEN ? != 0 THEN ? ELSE uid_validity END, uid_next=?,
-		last_sync_at=?, sync_state='ok', sync_error='' WHERE id=?`,
-		sync.UIDValidity, sync.UIDValidity, sync.UIDNext,
-		time.Now().UnixMilli(), folderID); err != nil {
-		return err
+	// Server counts: a complete present set is authoritative (derive
+	// from it when the adapter did not count); a partial batch only
+	// updates counts when it carries them, never zeroes them.
+	serverTotal, serverUnread, unsyncedOlder := sync.ServerTotal, sync.ServerUnread, sync.UnsyncedOlder
+	countsKnown := serverTotal > 0 || !sync.PresentPartial
+	if !sync.PresentPartial && serverTotal == 0 {
+		serverTotal = len(sync.Present)
+		serverUnread = 0
+		for _, flag := range sync.Present {
+			seen := flag.Seen
+			if override, ok := seenOverride[flag.UID]; ok {
+				seen = override
+			}
+			if !seen && !suppressed[flag.UID] {
+				serverUnread++
+			}
+		}
+	}
+	if countsKnown {
+		if _, err := tx.Exec(`UPDATE folders SET
+			uid_validity=CASE WHEN ? != 0 THEN ? ELSE uid_validity END,
+			uid_next=CASE WHEN ? != 0 THEN ? ELSE uid_next END,
+			last_sync_at=?, sync_state='ok', sync_error='',
+			server_total=?, server_unread=?, unsynced_older=? WHERE id=?`,
+			sync.UIDValidity, sync.UIDValidity, sync.UIDNext, sync.UIDNext,
+			time.Now().UnixMilli(), serverTotal, serverUnread, unsyncedOlder, folderID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE folders SET
+			uid_validity=CASE WHEN ? != 0 THEN ? ELSE uid_validity END,
+			uid_next=CASE WHEN ? != 0 THEN ? ELSE uid_next END,
+			last_sync_at=?, sync_state='ok', sync_error='' WHERE id=?`,
+			sync.UIDValidity, sync.UIDValidity, sync.UIDNext, sync.UIDNext,
+			time.Now().UnixMilli(), folderID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -437,8 +498,17 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 // ListMessages returns newest first. accountID 0 means the unified view
 // filtered by special use; otherwise folderID selects one folder.
 func (s *Store) ListMessages(accountID, folderID int64, special mail.SpecialUse, limit int) ([]Message, error) {
+	return s.ListMessagesPage(accountID, folderID, special, limit, 0)
+}
+
+// ListMessagesPage is ListMessages with an offset, for load-more
+// pagination past the first page.
+func (s *Store) ListMessagesPage(accountID, folderID int64, special mail.SpecialUse, limit, offset int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	query := `SELECT ` + messageColumns + ` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
@@ -455,8 +525,8 @@ func (s *Store) ListMessages(accountID, folderID int64, special mail.SpecialUse,
 		query += `m.account_id=? AND m.folder_id=?`
 		args = append(args, accountID, folderID)
 	}
-	query += ` ORDER BY m.date_ms DESC, m.id DESC LIMIT ?`
-	args = append(args, limit)
+	query += ` ORDER BY m.date_ms DESC, m.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -494,23 +564,23 @@ func (s *Store) GetMessage(id int64) (Message, error) {
 	return m, nil
 }
 
-// UnreadByAccount returns inbox unread counts keyed by account id.
+// UnreadByAccount returns inbox unread counts keyed by account id,
+// using the server-reported count once synced so older unsynced
+// mail is not under-reported.
 func (s *Store) UnreadByAccount() (map[int64]int, error) {
-	rows, err := s.db.Query(`SELECT m.account_id, COUNT(*) FROM messages m
-		JOIN folders f ON f.id=m.folder_id
-		WHERE f.special='inbox' AND m.seen=0 GROUP BY m.account_id`)
+	rows, err := s.db.Query(`SELECT ` + folderColumns + ` FROM folders f
+		WHERE f.special='inbox'`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	out := map[int64]int{}
 	for rows.Next() {
-		var id int64
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
+		f, err := scanFolder(rows)
+		if err != nil {
 			return nil, err
 		}
-		out[id] = n
+		out[f.AccountID] += f.Unread
 	}
 	return out, rows.Err()
 }

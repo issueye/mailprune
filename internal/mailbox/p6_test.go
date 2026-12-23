@@ -339,7 +339,9 @@ func TestSentItemNeverDowngradedToFailed(t *testing.T) {
 		t.Fatalf("after credential failure = %+v, want sent + append retry", got)
 	}
 	settings.AuthKind = mail.AuthPassword
-	if _, err := fx.svc.store.UpdateAccount(fx.account.ID, settings, "", true); err != nil {
+	// Flipping back to password needs the secret again: the OAuth
+	// flip cleared it (no stale credentials either way).
+	if _, err := fx.svc.store.UpdateAccount(fx.account.ID, settings, fx.imap.Pass, true); err != nil {
 		t.Fatal(err)
 	}
 

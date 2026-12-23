@@ -10,5 +10,6 @@
 | P4 | 已读/星标/移动/删除/归档离线队列与冲突处理 | 离线操作联网后与服务器一致 | 完成（待真实账号冒烟） |
 | P5 | OAuth2（Gmail/Outlook）、新邮件通知、打包冒烟 | Gmail 账号可登录同步发送 | 完成（待真实 client_id 冒烟） |
 | P6 | 数据安全批：charset 转码、附件 part 编号、MOVE/EXPUNGE 守卫、发送幂等、UIDValidity/文件夹/删账号清理 | 假服务器开关（无 IDLE/UIDPLUS、COPY 失败、GBK、auth 顺序）下集成测试证明不丢不重不误伤 | 完成（本地提交，未推送） |
+| P7 | 真实服务器批：OAuth secret/state、worker 恢复/singleflight、同步分片与老邮件回补、Gmail 标签语义/SPECIAL-USE、163 ID 握手、手动 STARTTLS 与配置校验 | 假服务器（Gmail 标签、RequireID、单夹失败）+ 针对性测试证明不忙循环、不丢整轮、未读准确 | 完成（本地提交，未推送；真实账号冒烟仍待凭据） |
 
 每阶段一个提交、契约/文档先行、全量自检（gofmt/vet/test/红线 grep）。

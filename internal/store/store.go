@@ -259,6 +259,18 @@ var migrations = []string{
 	DELETE FROM messages_fts WHERE rowid NOT IN (SELECT id FROM messages);
 	UPDATE outbox SET raw_send='', raw_sent=''
 		WHERE state='sent' AND sent_appended=1`,
+	// v8: real-server batch (P7).
+	// - oauth_client_secret_encrypted: the desktop-app client_secret
+	//   (not actually secret for installed apps, but encrypted at
+	//   rest like every other credential).
+	// - folders server counts: total/unread as the server reports
+	//   them (including older mail past the initial-fetch cap) plus
+	//   how many older messages are still unsynced, so badges and
+	//   the UI never under-report.
+	`ALTER TABLE accounts ADD COLUMN oauth_client_secret_encrypted TEXT NOT NULL DEFAULT '';
+	ALTER TABLE folders ADD COLUMN server_total INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE folders ADD COLUMN server_unread INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE folders ADD COLUMN unsynced_older INTEGER NOT NULL DEFAULT 0`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -338,8 +350,30 @@ func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Accou
 	return a, nil
 }
 
-// CreateAccount encrypts the secret and inserts the account.
+// checkEmailFree enforces case-insensitive email uniqueness: the
+// column UNIQUE is case-sensitive, but User@x and user@x are the same
+// mailbox at every real provider. excludeID skips the account itself.
+func (s *Store) checkEmailFree(email string, excludeID int64) error {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM accounts
+		WHERE lower(email)=lower(?) AND id != ?`, email, excludeID).Scan(&n)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("store: account %s already exists", email)
+	}
+	return nil
+}
+
+// CreateAccount encrypts the secret and inserts the account. OAuth
+// fields are always cleared: a password account must not carry stale
+// OAuth state.
 func (s *Store) CreateAccount(settings mail.Settings, secret string) (Account, error) {
+	if err := s.checkEmailFree(settings.Email, 0); err != nil {
+		return Account{}, err
+	}
+	settings.OAuthClientID = ""
 	encrypted, err := s.box.Encrypt(secret)
 	if err != nil {
 		return Account{}, err
@@ -364,33 +398,65 @@ func (s *Store) CreateAccount(settings mail.Settings, secret string) (Account, e
 	return s.GetAccount(id)
 }
 
-// UpdateAccount rewrites settings; an empty secret keeps the stored one.
+// UpdateAccount rewrites settings; an empty secret keeps the stored
+// one. Auth-kind consistency is enforced here so no caller can brick
+// an account: flipping to password clears every OAuth field, and an
+// OAuth account keeps its refresh token (client_id follows settings,
+// client_secret is replaced only when a new one is supplied).
 func (s *Store) UpdateAccount(id int64, settings mail.Settings, secret string, enabled bool) (Account, error) {
+	return s.updateAccount(id, settings, secret, "", enabled)
+}
+
+// UpdateAccountOAuth is UpdateAccount plus an optional replacement
+// OAuth client_secret (empty keeps the stored one).
+func (s *Store) UpdateAccountOAuth(id int64, settings mail.Settings, secret, clientSecret string, enabled bool) (Account, error) {
+	return s.updateAccount(id, settings, secret, clientSecret, enabled)
+}
+
+func (s *Store) updateAccount(id int64, settings mail.Settings, secret, clientSecret string, enabled bool) (Account, error) {
+	if err := s.checkEmailFree(settings.Email, id); err != nil {
+		return Account{}, err
+	}
 	now := time.Now().UnixMilli()
-	var err error
+	// Column fragments decided by auth kind; values stay bound.
+	secretClause := ""
+	var args []any
+	args = append(args, settings.Email, settings.DisplayName, settings.ProviderKind,
+		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
+		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
+		settings.AuthKind)
 	if secret != "" {
-		var encrypted string
-		encrypted, err = s.box.Encrypt(secret)
+		encrypted, err := s.box.Encrypt(secret)
 		if err != nil {
 			return Account{}, err
 		}
-		_, err = s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
-			imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
-			smtp_security=?, auth_kind=?, secret_encrypted=?, enabled=?, updated_at=?
-			WHERE id=?`,
-			settings.Email, settings.DisplayName, settings.ProviderKind,
-			settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
-			settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-			settings.AuthKind, encrypted, boolToInt(enabled), now, id)
-	} else {
-		_, err = s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
-			imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
-			smtp_security=?, auth_kind=?, enabled=?, updated_at=? WHERE id=?`,
-			settings.Email, settings.DisplayName, settings.ProviderKind,
-			settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
-			settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-			settings.AuthKind, boolToInt(enabled), now, id)
+		secretClause = ", secret_encrypted=?"
+		args = append(args, encrypted)
 	}
+	oauthClause := ""
+	if settings.AuthKind == mail.AuthOAuth2 {
+		oauthClause = ", oauth_client_id=?"
+		args = append(args, settings.OAuthClientID)
+		if clientSecret != "" {
+			encrypted, err := s.box.Encrypt(clientSecret)
+			if err != nil {
+				return Account{}, err
+			}
+			oauthClause += ", oauth_client_secret_encrypted=?"
+			args = append(args, encrypted)
+		}
+		if secret == "" {
+			// OAuth accounts carry no password secret.
+			secretClause = ", secret_encrypted=''"
+		}
+	} else {
+		oauthClause = ", oauth_client_id='', oauth_refresh_encrypted='', oauth_client_secret_encrypted=''"
+	}
+	args = append(args, boolToInt(enabled), now, id)
+	_, err := s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
+		imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
+		smtp_security=?, auth_kind=?`+secretClause+oauthClause+`,
+		enabled=?, updated_at=? WHERE id=?`, args...)
 	if err != nil {
 		return Account{}, fmt.Errorf("store: update account: %w", err)
 	}
@@ -473,21 +539,31 @@ func boolToInt(b bool) int {
 
 // CreateOAuthAccount inserts an OAuth2 account: no password secret, the
 // refresh token encrypted in its own column.
-func (s *Store) CreateOAuthAccount(settings mail.Settings, refreshToken string) (Account, error) {
+func (s *Store) CreateOAuthAccount(settings mail.Settings, refreshToken, clientSecret string) (Account, error) {
+	if err := s.checkEmailFree(settings.Email, 0); err != nil {
+		return Account{}, err
+	}
 	encrypted, err := s.box.Encrypt(refreshToken)
 	if err != nil {
 		return Account{}, err
+	}
+	secretEncrypted := ""
+	if clientSecret != "" {
+		if secretEncrypted, err = s.box.Encrypt(clientSecret); err != nil {
+			return Account{}, err
+		}
 	}
 	now := time.Now().UnixMilli()
 	res, err := s.db.Exec(`INSERT INTO accounts
 		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
 		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
-		 created_at, updated_at, oauth_client_id, oauth_refresh_encrypted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?)`,
+		 created_at, updated_at, oauth_client_id, oauth_refresh_encrypted,
+		 oauth_client_secret_encrypted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?)`,
 		settings.Email, settings.DisplayName, settings.ProviderKind,
 		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
 		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-		settings.AuthKind, now, now, settings.OAuthClientID, encrypted)
+		settings.AuthKind, now, now, settings.OAuthClientID, encrypted, secretEncrypted)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)
@@ -516,15 +592,42 @@ func (s *Store) OAuthRefresh(id int64) (string, error) {
 }
 
 // SetOAuthRefresh stores a rotated (or re-authorized) refresh token,
-// optionally updating the client_id at the same time.
-func (s *Store) SetOAuthRefresh(id int64, clientID, refreshToken string) error {
+// optionally updating the client_id / client_secret at the same time
+// (empty keeps the stored value).
+func (s *Store) SetOAuthRefresh(id int64, clientID, clientSecret, refreshToken string) error {
 	encrypted, err := s.box.Encrypt(refreshToken)
 	if err != nil {
 		return err
 	}
+	secretEncrypted := ""
+	if clientSecret != "" {
+		if secretEncrypted, err = s.box.Encrypt(clientSecret); err != nil {
+			return err
+		}
+	}
 	_, err = s.db.Exec(`UPDATE accounts SET oauth_refresh_encrypted=?,
 		oauth_client_id=CASE WHEN ? != '' THEN ? ELSE oauth_client_id END,
+		oauth_client_secret_encrypted=CASE WHEN ? != '' THEN ? ELSE oauth_client_secret_encrypted END,
 		updated_at=? WHERE id=?`,
-		encrypted, clientID, clientID, time.Now().UnixMilli(), id)
+		encrypted, clientID, clientID, secretEncrypted, secretEncrypted,
+		time.Now().UnixMilli(), id)
 	return err
+}
+
+// OAuthClientSecret returns the decrypted desktop-app client_secret
+// for the token path alone ("" when none is stored). Callers must
+// never log or display it.
+func (s *Store) OAuthClientSecret(id int64) (string, error) {
+	var encrypted string
+	err := s.db.QueryRow(`SELECT oauth_client_secret_encrypted FROM accounts WHERE id=?`, id).Scan(&encrypted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if encrypted == "" {
+		return "", nil
+	}
+	return s.box.Decrypt(encrypted)
 }

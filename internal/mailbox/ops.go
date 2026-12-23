@@ -215,6 +215,13 @@ func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error 
 		remote[i] = op.Remote()
 	}
 	outcomes, err := operator.ApplyOps(ctx, account.Settings, secret, remote)
+	if err != nil && s.handleAuthFailure(ctx, accountID, err) {
+		// Revoked access token: refreshed above; the dial failed
+		// before any op applied, so one retry is safe.
+		if fresh, credErr := s.credential(ctx, accountID); credErr == nil {
+			outcomes, err = operator.ApplyOps(ctx, account.Settings, fresh, remote)
+		}
+	}
 	if err != nil {
 		// Offline / auth / connect: everything stays queued, backed off.
 		for _, op := range ops {

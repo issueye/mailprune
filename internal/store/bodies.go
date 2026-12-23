@@ -348,6 +348,7 @@ type SearchQuery struct {
 	ToMs           int64
 	HasAttachments bool
 	Limit          int
+	Offset         int
 }
 
 // Search runs the query against the local index only (offline-safe).
@@ -413,8 +414,12 @@ func (s *Store) Search(q SearchQuery) ([]Message, error) {
 	if q.HasAttachments {
 		query += ` AND m.has_attachments=1`
 	}
-	query += ` ORDER BY m.date_ms DESC, m.id DESC LIMIT ?`
-	args = append(args, limit)
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	query += ` ORDER BY m.date_ms DESC, m.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: search: %w", err)

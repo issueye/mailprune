@@ -50,7 +50,7 @@ func newMailNotification(account store.Account, cursors map[string]mail.FolderCu
 	}
 	var fresh []mail.Message
 	for _, fs := range result.Folders {
-		if fs.Folder.Special != mail.SpecialInbox {
+		if fs.Folder.Special != mail.SpecialInbox || fs.Backfill {
 			continue
 		}
 		cursor, known := cursors[fs.Folder.Name]

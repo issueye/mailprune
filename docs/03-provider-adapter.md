@@ -44,9 +44,14 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
 ## 6. P5 OAuth2 与通知
 
 - Gmail / Outlook 预设支持 OAuth2（`auth_kind=oauth2`）：授权码 + PKCE
-  （S256）+ 回环重定向（`127.0.0.1` 随机端口，state 校验，超时关闭），
-  系统浏览器打开授权页。client_id 由用户自备（桌面应用注册说明见 README），
-  不内置任何 client secret。
+  （S256）+ 回环重定向（`127.0.0.1` 随机端口，state 先验且常量时间
+  比较、伪造回调不中止授权，超时关闭），系统浏览器打开授权页。
+  client_id 由用户自备（桌面应用注册说明见 README），不内置任何
+  client 凭据；Google 桌面应用的 client_secret（非机密但 token
+  交换/刷新必需）由用户填入、加密落库，Outlook 公共客户端不带
+  secret。token 请求带超时；只有 `invalid_grant`（或缺 secret）标
+  NeedsReauth，网络/5xx 只报同步失败退避重试；刷新按账号
+  singleflight，access token 被服务端撤销时清缓存刷新并重试一次。
 - scope：Gmail `https://mail.google.com/`；Outlook
   `https://outlook.office.com/IMAP.AccessAsUser.All`、
   `https://outlook.office.com/SMTP.Send`、`offline_access`。
@@ -57,3 +62,24 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
   授权端点、scope 等服务商私有语义只在 provider 包内。
 - 新邮件通知：同步发现收件箱新 UID 且非首次全量时通知（系统通知 +
   未读角标 + 窗口内通知条）；可开关，勿扰时段内只更新角标不弹窗。
+
+## 7. P7 真实服务器批
+
+- 同步按文件夹流式提交、信封分片（每夹每轮新邮件/老邮件回补各
+  500、每批 100、预算检查）：单夹失败不丢整轮，大邮箱渐进完成；
+  首次 500 上限之外的老邮件按游标 MinUID 逐轮回补，未读/总数用
+  服务器计数（不因上限少报），列表分页加载更多。正文回补后台化
+  且单连接批量（一次登录），不拖住 IDLE/手动同步。无 IDLE 时按
+  轮询间隔等待，不忙循环；worker 凭据失败退避续跑，重新授权
+  唤醒恢复；停用账号立即停 worker（含在跑轮次）。
+- LIST 请求 `RETURN (SPECIAL-USE)`，特殊文件夹不靠名字猜（本地化
+  名可映射）；`\All`/`\Important`/`\Flagged` 等虚拟系统视图
+  排除同步（避免双份正文/计数/搜索），All Mail 不映射 Archive，
+  仅作标签型服务器的归档目标。
+- 163/126 的 ID 握手：go-imap 解析不了列表形 `* ID (...)` 响应，
+  故仅对需要的服务器在原始连接层把该响应改写为 `* ID NIL` 后再
+  发 ID 命令（隐式 TLS；STARTTLS 明确报错提示改 993），文档注明。
+- 手动配置 IMAP/SMTP 安全模式可分别选 TLS/STARTTLS；normalize
+  收紧（邮箱格式、端口范围、host/secret trim、security/authKind
+  取值、邮箱大小写不敏感去重）；UpdateAccount 重测连接后保存
+  （停用除外），auth_kind 翻转清理残留凭据不变砖；TLS 强制校验证书。
