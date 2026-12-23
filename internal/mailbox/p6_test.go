@@ -33,8 +33,13 @@ func TestGBKMailReadableAndSearchable(t *testing.T) {
 	if !ok {
 		t.Fatalf("synced subjects = %v, want GBK subject decoded", msgs)
 	}
-	if !strings.Contains(msg.Message.BodyText, "本周五下午发版") {
-		t.Fatalf("body = %q, want readable Chinese", msg.Message.BodyText)
+	// List rows carry no body (summary columns); the detail read does.
+	if msg.Message.BodyText != "" {
+		t.Fatalf("list body = %q, want empty summary", msg.Message.BodyText)
+	}
+	detail, err := fx.svc.Message(ctx, msg.ID)
+	if err != nil || !strings.Contains(detail.Message.BodyText, "本周五下午发版") {
+		t.Fatalf("body = %q, %v; want readable Chinese", detail.Message.BodyText, err)
 	}
 	hits, err := fx.svc.Search(ctx, store.SearchQuery{Text: "下午发版"})
 	if err != nil || len(hits) != 1 {
@@ -91,13 +96,13 @@ func TestUIDValidityChangeClearsStale(t *testing.T) {
 	if !ok || fresh.Message.UID != 1 {
 		t.Fatalf("fresh = %+v", msgs)
 	}
-	if strings.Contains(fresh.Message.BodyText, "old unique") ||
-		!strings.Contains(fresh.Message.BodyText, "body of NewMail") {
-		t.Fatalf("new body = %q, want its own, not the old message's",
-			fresh.Message.BodyText)
-	}
 	detail, err := fx.svc.Message(ctx, fresh.ID)
-	if err != nil || len(detail.Attachments) != 0 {
+	if err != nil || strings.Contains(detail.Message.BodyText, "old unique") ||
+		!strings.Contains(detail.Message.BodyText, "body of NewMail") {
+		t.Fatalf("new body = %q, %v; want its own, not the old message's",
+			detail.Message.BodyText, err)
+	}
+	if len(detail.Attachments) != 0 {
 		t.Fatalf("new attachments = %+v, %v; want none inherited",
 			detail.Attachments, err)
 	}

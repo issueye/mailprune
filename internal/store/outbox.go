@@ -33,14 +33,18 @@ type Draft struct {
 	Attachments  []DraftAttachment
 	RemoteFolder string
 	RemoteUID    uint32
-	Dirty        bool
-	CreatedAt    int64
-	UpdatedAt    int64
+	// MessageID is the stable Message-ID of the server copy, so
+	// re-APPENDs keep one identity instead of minting a new one
+	// per save.
+	MessageID string
+	Dirty     bool
+	CreatedAt int64
+	UpdatedAt int64
 }
 
 const draftColumns = `id, account_id, to_addrs, cc_addrs, bcc_addrs, subject,
 	body, in_reply_to, references_hdr, attachments_json, remote_folder,
-	remote_uid, dirty, created_at, updated_at`
+	remote_uid, dirty, created_at, updated_at, message_id`
 
 func scanDraft(row interface{ Scan(...any) error }) (Draft, error) {
 	var d Draft
@@ -48,7 +52,7 @@ func scanDraft(row interface{ Scan(...any) error }) (Draft, error) {
 	var dirty int
 	err := row.Scan(&d.ID, &d.AccountID, &d.To, &d.Cc, &d.Bcc, &d.Subject,
 		&d.Body, &d.InReplyTo, &d.References, &attachments, &d.RemoteFolder,
-		&d.RemoteUID, &dirty, &d.CreatedAt, &d.UpdatedAt)
+		&d.RemoteUID, &dirty, &d.CreatedAt, &d.UpdatedAt, &d.MessageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Draft{}, ErrNotFound
 	}
@@ -75,11 +79,11 @@ func (s *Store) SaveDraft(d Draft) (Draft, error) {
 		res, err := s.db.Exec(`INSERT INTO drafts
 			(account_id, to_addrs, cc_addrs, bcc_addrs, subject, body,
 			 in_reply_to, references_hdr, attachments_json, remote_folder,
-			 remote_uid, dirty, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+			 remote_uid, dirty, created_at, updated_at, message_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
 			d.AccountID, d.To, d.Cc, d.Bcc, d.Subject, d.Body,
 			d.InReplyTo, d.References, string(attachments), d.RemoteFolder,
-			d.RemoteUID, now, now)
+			d.RemoteUID, now, now, d.MessageID)
 		if err != nil {
 			return Draft{}, fmt.Errorf("store: create draft: %w", err)
 		}
@@ -88,9 +92,11 @@ func (s *Store) SaveDraft(d Draft) (Draft, error) {
 	}
 	res, err := s.db.Exec(`UPDATE drafts SET account_id=?, to_addrs=?, cc_addrs=?,
 		bcc_addrs=?, subject=?, body=?, in_reply_to=?, references_hdr=?,
-		attachments_json=?, dirty=1, updated_at=? WHERE id=?`,
+		attachments_json=?, dirty=1, updated_at=?,
+		message_id=CASE WHEN ? != '' THEN ? ELSE message_id END WHERE id=?`,
 		d.AccountID, d.To, d.Cc, d.Bcc, d.Subject, d.Body,
-		d.InReplyTo, d.References, string(attachments), now, d.ID)
+		d.InReplyTo, d.References, string(attachments), now,
+		d.MessageID, d.MessageID, d.ID)
 	if err != nil {
 		return Draft{}, fmt.Errorf("store: update draft: %w", err)
 	}
@@ -177,6 +183,104 @@ func (s *Store) DeleteDraft(id int64) error {
 	return nil
 }
 
+// InsertDraftLink stores a draft that already exists on the server
+// (created by another client, opened here for editing) linked to its
+// remote copy and not dirty: merely opening it must not APPEND a
+// duplicate; the first edit marks it dirty and the next sync
+// replaces the remote copy.
+func (s *Store) InsertDraftLink(d Draft) (Draft, error) {
+	attachments, _ := json.Marshal(d.Attachments)
+	if d.Attachments == nil {
+		attachments = []byte("[]")
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`INSERT INTO drafts
+		(account_id, to_addrs, cc_addrs, bcc_addrs, subject, body,
+		 in_reply_to, references_hdr, attachments_json, remote_folder,
+		 remote_uid, dirty, created_at, updated_at, message_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		d.AccountID, d.To, d.Cc, d.Bcc, d.Subject, d.Body,
+		d.InReplyTo, d.References, string(attachments), d.RemoteFolder,
+		d.RemoteUID, now, now, d.MessageID)
+	if err != nil {
+		return Draft{}, fmt.Errorf("store: link draft: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.GetDraft(id)
+}
+
+// DraftByRemote returns the local draft linked to one server copy,
+// if any — reopening the same remote draft must not fork it.
+func (s *Store) DraftByRemote(accountID int64, folder string, uid uint32) (Draft, error) {
+	return scanDraft(s.db.QueryRow(`SELECT `+draftColumns+` FROM drafts
+		WHERE account_id=? AND remote_folder=? AND remote_uid=? ORDER BY id LIMIT 1`,
+		accountID, folder, uid))
+}
+
+// DeleteDraftIfUnchanged deletes a draft only when it has not been
+// edited since updatedAt (the moment its send was queued). False
+// means newer edits exist and the draft must survive delivery of
+// the queued copy. updatedAt 0 (legacy queue rows) always deletes,
+// matching the old behavior for items queued before the snapshot.
+func (s *Store) DeleteDraftIfUnchanged(id, updatedAt int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM drafts WHERE id=?
+		AND (?=0 OR updated_at=?)`, id, updatedAt, updatedAt)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// DraftTombstone is a server draft copy whose deletion is still
+// owed: the local draft is gone but the remote delete has not been
+// confirmed (offline, transient failure). Retried after sync; the
+// copy is hidden from the drafts list meanwhile so it does not
+// resurface as an orphan.
+type DraftTombstone struct {
+	AccountID  int64
+	FolderName string
+	UID        uint32
+}
+
+// AddDraftTombstone records an owed remote draft deletion.
+func (s *Store) AddDraftTombstone(accountID int64, folder string, uid uint32) error {
+	if uid == 0 || folder == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO draft_tombstones
+		(account_id, folder_name, uid, created_at) VALUES (?, ?, ?, ?)`,
+		accountID, folder, uid, time.Now().UnixMilli())
+	return err
+}
+
+// DraftTombstones lists owed deletions; accountID 0 is all accounts.
+func (s *Store) DraftTombstones(accountID int64) ([]DraftTombstone, error) {
+	rows, err := s.db.Query(`SELECT account_id, folder_name, uid
+		FROM draft_tombstones WHERE (?=0 OR account_id=?)
+		ORDER BY account_id, folder_name, uid`, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []DraftTombstone{}
+	for rows.Next() {
+		var tomb DraftTombstone
+		if err := rows.Scan(&tomb.AccountID, &tomb.FolderName, &tomb.UID); err != nil {
+			return nil, err
+		}
+		out = append(out, tomb)
+	}
+	return out, rows.Err()
+}
+
+// ClearDraftTombstone drops an owed deletion once confirmed.
+func (s *Store) ClearDraftTombstone(accountID int64, folder string, uid uint32) error {
+	_, err := s.db.Exec(`DELETE FROM draft_tombstones
+		WHERE account_id=? AND folder_name=? AND uid=?`, accountID, folder, uid)
+	return err
+}
+
 // OutboxState is one queued message's honest delivery state.
 type OutboxState string
 
@@ -191,26 +295,30 @@ const (
 // OutboxItem is one queued outgoing message with both raw copies:
 // RawSend (no Bcc header) for SMTP, RawSent (with Bcc) for APPEND.
 type OutboxItem struct {
-	ID           int64
-	AccountID    int64
-	DraftID      int64
-	MessageID    string
-	Subject      string
-	Recipients   string
-	RawSend      []byte
-	RawSent      []byte
-	State        OutboxState
-	Attempts     int
-	LastError    string
-	NextRetryAt  int64
-	SentAppended bool
-	CreatedAt    int64
-	UpdatedAt    int64
+	ID        int64
+	AccountID int64
+	DraftID   int64
+	// DraftUpdatedAt snapshots the linked draft's updated_at at
+	// queue time; delivery deletes the draft only if it still
+	// matches, so edits made after queueing survive.
+	DraftUpdatedAt int64
+	MessageID      string
+	Subject        string
+	Recipients     string
+	RawSend        []byte
+	RawSent        []byte
+	State          OutboxState
+	Attempts       int
+	LastError      string
+	NextRetryAt    int64
+	SentAppended   bool
+	CreatedAt      int64
+	UpdatedAt      int64
 }
 
 const outboxColumns = `id, account_id, draft_id, message_id, subject,
 	recipients, raw_send, raw_sent, state, attempts, last_error,
-	next_retry_at, sent_appended, created_at, updated_at`
+	next_retry_at, sent_appended, created_at, updated_at, draft_updated_at`
 
 func scanOutbox(row interface{ Scan(...any) error }) (OutboxItem, error) {
 	var item OutboxItem
@@ -218,7 +326,7 @@ func scanOutbox(row interface{ Scan(...any) error }) (OutboxItem, error) {
 	err := row.Scan(&item.ID, &item.AccountID, &item.DraftID, &item.MessageID,
 		&item.Subject, &item.Recipients, &item.RawSend, &item.RawSent,
 		&item.State, &item.Attempts, &item.LastError, &item.NextRetryAt,
-		&appended, &item.CreatedAt, &item.UpdatedAt)
+		&appended, &item.CreatedAt, &item.UpdatedAt, &item.DraftUpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OutboxItem{}, ErrNotFound
 	}
@@ -252,10 +360,11 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, error) {
 	res, err := tx.Exec(`INSERT INTO outbox
 		(account_id, draft_id, message_id, subject, recipients, raw_send,
 		 raw_sent, state, attempts, last_error, next_retry_at, sent_appended,
-		 created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, '', 0, 0, ?, ?)`,
+		 created_at, updated_at, draft_updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, '', 0, 0, ?, ?, ?)`,
 		item.AccountID, item.DraftID, item.MessageID, item.Subject,
-		item.Recipients, item.RawSend, item.RawSent, now, now)
+		item.Recipients, item.RawSend, item.RawSent, now, now,
+		item.DraftUpdatedAt)
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("store: enqueue: %w", err)
 	}
@@ -434,4 +543,16 @@ func (s *Store) RecoverSending() (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// RequeueOutboxOffline records a connectivity failure without
+// counting it as an attempt: ClaimOutbox already incremented the
+// counter, so it is handed back. Being offline must not exhaust
+// the automatic-retry budget and strand the message as failed.
+func (s *Store) RequeueOutboxOffline(id int64, lastErr string, nextRetryAt int64) error {
+	_, err := s.db.Exec(`UPDATE outbox SET state='failed',
+		attempts=MAX(0, attempts-1), last_error=?, next_retry_at=?,
+		updated_at=? WHERE id=?`,
+		lastErr, nextRetryAt, time.Now().UnixMilli(), id)
+	return err
 }

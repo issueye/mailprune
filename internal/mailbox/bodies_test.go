@@ -2,9 +2,11 @@ package mailbox
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,18 +19,19 @@ import (
 // fakeFetcherSyncer syncs envelopes, then serves bodies/parts on demand.
 type fakeFetcherSyncer struct {
 	fakeSyncer
-	bodyCalls int
+	bodyCalls atomic.Int32 // backfill goroutine writes, test reads
 }
 
 func (f *fakeFetcherSyncer) FetchBody(ctx context.Context, s mail.Settings,
 	secret, folder string, uid uint32) (mail.BodyContent, []mail.Attachment, error) {
-	f.bodyCalls++
+	f.bodyCalls.Add(1)
 	return mail.BodyContent{Text: "正文内容 fetched on demand"}, nil, nil
 }
 
 func (f *fakeFetcherSyncer) FetchAttachment(ctx context.Context, s mail.Settings,
-	secret, folder string, uid uint32, partID, encoding string) ([]byte, error) {
-	return []byte("PDF-BYTES"), nil
+	secret, folder string, uid uint32, partID, encoding string, w io.Writer) (int64, error) {
+	n, err := w.Write([]byte("PDF-BYTES"))
+	return int64(n), err
 }
 
 // TestProgressiveBodyAndAttachmentDownload: sync backfills bodies,
@@ -69,11 +72,11 @@ func TestProgressiveBodyAndAttachmentDownload(t *testing.T) {
 	}
 	// Backfill runs in the background now; wait for it to land.
 	deadline := time.Now().Add(5 * time.Second)
-	for syncer.bodyCalls < 2 && time.Now().Before(deadline) {
+	for syncer.bodyCalls.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if syncer.bodyCalls != 2 {
-		t.Fatalf("progressive body fetches = %d, want 2", syncer.bodyCalls)
+	if syncer.bodyCalls.Load() != 2 {
+		t.Fatalf("progressive body fetches = %d, want 2", syncer.bodyCalls.Load())
 	}
 	messages, err := svc.Messages(ctx, 0, 0, mail.SpecialInbox)
 	if err != nil || len(messages) != 2 || !messages[0].Message.BodyFetched {
@@ -84,8 +87,8 @@ func TestProgressiveBodyAndAttachmentDownload(t *testing.T) {
 	if err != nil || !strings.Contains(detail.Message.BodyText, "fetched on demand") {
 		t.Fatalf("detail = %+v, %v", detail, err)
 	}
-	if syncer.bodyCalls != 2 {
-		t.Fatalf("EnsureBody refetched: calls = %d", syncer.bodyCalls)
+	if syncer.bodyCalls.Load() != 2 {
+		t.Fatalf("EnsureBody refetched: calls = %d", syncer.bodyCalls.Load())
 	}
 	// Search finds the fetched body.
 	hits, err := svc.Search(ctx, store.SearchQuery{Text: "正文内容"})

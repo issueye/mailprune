@@ -31,11 +31,12 @@ func (s *Service) operator() (provider.Operator, error) {
 func (s *Service) enqueue(ctx context.Context, msg store.Message,
 	kind mail.OpKind, targetFolder string, targetSpecial mail.SpecialUse) error {
 	_, err := s.store.EnqueueOp(store.PendingOp{
-		AccountID: msg.AccountID, MessageID: msg.ID, Kind: kind,
+		AccountID: msg.AccountID, LocalMessageID: msg.ID, Kind: kind,
 		FolderID: msg.FolderID, FolderName: msg.FolderName,
 		UID: msg.Message.UID, UIDValidity: s.store.FolderValidity(msg.FolderID),
 		TargetFolder: targetFolder, TargetSpecial: targetSpecial,
-		Subject: msg.Message.Subject, FromAddr: msg.Message.FromAddr,
+		MessageID: msg.Message.MessageID,
+		Subject:   msg.Message.Subject, FromAddr: msg.Message.FromAddr,
 	})
 	if err != nil {
 		return err
@@ -61,7 +62,7 @@ func (s *Service) applyToMessages(ctx context.Context, ids []int64,
 	kind mail.OpKind, targetFolder string, targetSpecial mail.SpecialUse) error {
 	var firstErr error
 	for _, id := range ids {
-		msg, err := s.store.GetMessage(id)
+		msg, err := s.store.GetMessageSummary(id)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -127,7 +128,7 @@ func (s *Service) applySpecial(ctx context.Context, ids []int64,
 	kind mail.OpKind, special mail.SpecialUse) error {
 	var firstErr error
 	for _, id := range ids {
-		msg, err := s.store.GetMessage(id)
+		msg, err := s.store.GetMessageSummary(id)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -187,13 +188,15 @@ func (s *Service) DismissPendingOp(ctx context.Context, id int64) error {
 	return s.store.DeletePendingOp(id)
 }
 
-// ProcessPendingOps replays one account's due operations in order.
-// Connection failure backs every due op off; conflicts park visibly;
-// applied ops leave the queue. Without an operator (tests) ops stay
-// queued and nothing is claimed.
+// ProcessPendingOps replays one account's due operations in strict
+// FIFO order. Replay serializes per account (kick vs worker vs
+// manual) without blocking other accounts. A transient failure
+// stops the round — later ops stay queued untouched behind it — and
+// a connectivity failure backs off without counting as an attempt,
+// so a long offline stretch never parks the queue as conflicts.
 func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error {
-	s.opsMu.Lock()
-	defer s.opsMu.Unlock()
+	unlock := s.opsLocks.lock(accountID)
+	defer unlock()
 	operator, err := s.operator()
 	if err != nil {
 		return nil
@@ -202,12 +205,16 @@ func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error 
 	if err != nil || len(ops) == 0 {
 		return err
 	}
+	defer s.notifyStateChanged(accountID)
 	account, err := s.store.GetAccount(accountID)
 	if err != nil {
 		return err
 	}
 	secret, err := s.credential(ctx, accountID)
 	if err != nil {
+		// Credential failures (offline token refresh, decrypt
+		// mismatch) burn no attempts; the ops stay due for the
+		// next kick once the credential works again.
 		return err
 	}
 	remote := make([]mail.RemoteOp, len(ops))
@@ -223,43 +230,58 @@ func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error 
 		}
 	}
 	if err != nil {
-		// Offline / auth / connect: everything stays queued, backed off.
-		for _, op := range ops {
-			s.finishOpFailure(op, err.Error())
-		}
+		// The connection itself failed before anything was
+		// decided. Connectivity failures back the head op off
+		// without counting an attempt (offline ≠ failing);
+		// anything else (auth refusal) counts toward the cap.
+		// Only the head op is stamped — the rest keep their
+		// state behind it, preserving FIFO.
+		s.finishOpFailure(ops[0], err.Error(), provider.IsConnectionError(err), false)
 		s.log.Warn("Pending ops replay failed",
 			map[string]any{"email": account.Settings.Email, "error": err.Error()})
 		return err
 	}
 	for i, op := range ops {
 		if i >= len(outcomes) {
-			s.finishOpFailure(op, "服务器未返回操作结果")
-			continue
+			break // not attempted; leave queued behind the head
 		}
 		outcome := outcomes[i]
 		switch outcome.Status {
 		case mail.OpApplied:
 			_ = s.store.DeletePendingOp(op.ID)
+		case mail.OpDeferred:
+			// Not attempted (earlier op failed): untouched.
 		case mail.OpConflict:
-			_ = s.store.FinishOp(op.ID, store.OpConflict, outcome.Err, 0)
+			_ = s.store.FinishOp(op.ID, store.OpConflict, outcome.Err, 0, true, outcome.Copied)
 			s.log.Warn("Pending op conflict", map[string]any{
 				"email": account.Settings.Email, "op": string(op.Kind),
 				"error": outcome.Err})
 		default:
-			s.finishOpFailure(op, outcome.Err)
+			s.finishOpFailure(op, outcome.Err, outcome.Connection, outcome.Copied)
 		}
 	}
 	return nil
 }
 
+// connRetryDelay is the flat backoff after a connectivity failure:
+// short enough to recover promptly when the network returns, and
+// not attempt-counted, so it can repeat indefinitely offline.
+const connRetryDelay = 30 * time.Second
+
 // finishOpFailure backs an op off, parking it as a conflict once the
-// attempt cap is hit so nothing retries forever invisibly.
-func (s *Service) finishOpFailure(op store.PendingOp, errText string) {
+// counted-attempt cap is hit so nothing retries forever invisibly.
+// Connectivity failures never count and never park.
+func (s *Service) finishOpFailure(op store.PendingOp, errText string, connection, copied bool) {
+	if connection {
+		next := time.Now().Add(connRetryDelay).UnixMilli()
+		_ = s.store.FinishOp(op.ID, store.OpPending, errText, next, false, copied)
+		return
+	}
 	if op.Attempts+1 >= maxOpAttempts {
 		_ = s.store.FinishOp(op.ID, store.OpConflict,
-			fmt.Sprintf("多次回放失败（%d 次）：%s", op.Attempts+1, errText), 0)
+			fmt.Sprintf("多次回放失败（%d 次）：%s", op.Attempts+1, errText), 0, true, copied)
 		return
 	}
 	next := time.Now().Add(backoff(op.Attempts)).UnixMilli()
-	_ = s.store.FinishOp(op.ID, store.OpPending, errText, next)
+	_ = s.store.FinishOp(op.ID, store.OpPending, errText, next, true, copied)
 }

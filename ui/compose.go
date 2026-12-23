@@ -13,7 +13,6 @@ import (
 
 	"github.com/learningdog1/mailprune/internal/mail"
 	"github.com/learningdog1/mailprune/internal/mailbox"
-	"github.com/learningdog1/mailprune/internal/store"
 )
 
 // defaultComposeAccount is the current view's account, else the first.
@@ -41,7 +40,7 @@ func (s *uiState) openCompose(input mailbox.DraftInput) {
 	s.cTo, s.cCc, s.cBcc = input.To, input.Cc, input.Bcc
 	s.cSubject, s.cBody = input.Subject, input.Body
 	s.cInReplyTo, s.cReferences = input.InReplyTo, input.References
-	s.cAttachments = append([]store.DraftAttachment(nil), input.Attachments...)
+	s.cAttachments = append([]mailbox.DraftAttachment(nil), input.Attachments...)
 	s.cAttachPath, s.cErr = "", ""
 	s.cSnapshot = s.composeSnapshot()
 	s.cDirtySince = time.Time{}
@@ -52,7 +51,7 @@ func (s *uiState) openCompose(input mailbox.DraftInput) {
 
 // openReply ensures the body is present (for quoting), then opens the
 // compose panel as a reply from the message's own account.
-func (s *uiState) openReply(m *store.Message, all bool) {
+func (s *uiState) openReply(m *mailbox.Message, all bool) {
 	s.runAsync(func() {
 		fresh, _ := s.app.Mailbox.EnsureBody(context.Background(), m.ID)
 		apply := func() {
@@ -66,7 +65,7 @@ func (s *uiState) openReply(m *store.Message, all bool) {
 	})
 }
 
-func (s *uiState) openForward(m *store.Message) {
+func (s *uiState) openForward(m *mailbox.Message) {
 	s.runAsync(func() {
 		fresh, _ := s.app.Mailbox.EnsureBody(context.Background(), m.ID)
 		input, note := s.app.Mailbox.ForwardInput(context.Background(), fresh)
@@ -75,6 +74,31 @@ func (s *uiState) openForward(m *store.Message) {
 			if note != "" {
 				s.cErr = note
 			}
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
+		}
+	})
+}
+
+// openRemoteDraft opens a Drafts-folder message (e.g. created by
+// another client) in the editor, linked to its server copy so
+// saving replaces that copy instead of forking a duplicate.
+func (s *uiState) openRemoteDraft(m *mailbox.Message) {
+	s.runAsync(func() {
+		input, note, err := s.app.Mailbox.OpenRemoteDraft(context.Background(), m.ID)
+		apply := func() {
+			if err != nil {
+				s.note = "打开草稿失败：" + err.Error()
+				return
+			}
+			s.openCompose(input)
+			if note != "" {
+				s.cErr = note
+			}
+			s.refresh()
 		}
 		if s.win != nil {
 			s.win.Update(apply)
@@ -237,15 +261,15 @@ func (s *uiState) doSend() {
 			// openCompose, so a late second click queues nothing.
 			s.composeOpen = false
 			switch item.State {
-			case store.OutboxSent:
+			case mailbox.OutboxSent:
 				s.note = "已发送"
 				if !item.SentAppended {
 					s.note = "已发送，保存到已发送待重试（见发件箱）"
 				}
-			case store.OutboxUncertain:
+			case mailbox.OutboxUncertain:
 				s.note = "发送中断，投递不确定，已进发件箱待确认"
 				s.showOutbox = true
-			case store.OutboxFailed:
+			case mailbox.OutboxFailed:
 				s.note = "发送失败，已进发件箱：" + item.LastError
 				s.showOutbox = true
 			default:
@@ -481,20 +505,20 @@ func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 	}
 }
 
-func outboxStateLabel(item store.OutboxItem) string {
+func outboxStateLabel(item mailbox.OutboxItem) string {
 	switch item.State {
-	case store.OutboxQueued:
+	case mailbox.OutboxQueued:
 		return "排队中"
-	case store.OutboxSending:
+	case mailbox.OutboxSending:
 		return "发送中…"
-	case store.OutboxFailed:
+	case mailbox.OutboxFailed:
 		if item.NextRetryAt > 0 {
 			return "失败 · " + fmtTime(item.NextRetryAt) + " 自动重试"
 		}
 		return "失败 · 待手动重试"
-	case store.OutboxUncertain:
+	case mailbox.OutboxUncertain:
 		return "投递不确定 · 待确认"
-	case store.OutboxSent:
+	case mailbox.OutboxSent:
 		return "已发送 · 已发送副本待保存"
 	}
 	return string(item.State)
@@ -530,8 +554,8 @@ func (s *uiState) outboxPane(c *gui.Context) {
 						gui.Text(c, item.LastError).FontSize(11).TextColor(t.Danger)
 					}
 					gui.Row(c).Gap(6).Children(func() {
-						if item.State == store.OutboxFailed ||
-							item.State == store.OutboxUncertain {
+						if item.State == mailbox.OutboxFailed ||
+							item.State == mailbox.OutboxUncertain {
 							if s.confirmRetry == item.ID {
 								gui.Text(c, "可能重复投递，确认重试？").FontSize(12)
 								if components.Button(c, "确认重试", components.ButtonPrimary).Clicked() {
@@ -542,14 +566,14 @@ func (s *uiState) outboxPane(c *gui.Context) {
 									s.confirmRetry = 0
 								}
 							} else if components.Button(c, "重试", components.ButtonSecondary).Clicked() {
-								if item.State == store.OutboxUncertain {
+								if item.State == mailbox.OutboxUncertain {
 									s.confirmRetry = item.ID
 								} else {
 									s.retryOutbox(item.ID)
 								}
 							}
 						}
-						if item.State != store.OutboxSending {
+						if item.State != mailbox.OutboxSending {
 							if components.Button(c, "删除", components.ButtonOutline).Clicked() {
 								_ = s.app.Mailbox.DiscardOutbox(context.Background(), item.ID)
 								s.refresh()

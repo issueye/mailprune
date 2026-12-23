@@ -62,19 +62,28 @@ func IsAmbiguousSend(err error) bool {
 	return errors.As(err, &sendErr) && sendErr.Ambiguous
 }
 
+// IsConnectionSend reports whether a submission failed before any
+// SMTP dialogue because the server could not be reached at all —
+// the offline case that must not burn send attempts.
+func IsConnectionSend(err error) bool {
+	var sendErr *SendError
+	return errors.As(err, &sendErr) && sendErr.Stage == StageConnect &&
+		IsConnectionError(err)
+}
+
 // dialSMTP connects, upgrades and authenticates, reusing the same AUTH
 // negotiation as the connection test.
 func (g *Generic) dialSMTP(ctx context.Context, settings mail.Settings, secret string) (*smtp.Client, *session, error) {
 	s, err := g.dial(ctx, settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity)
 	if err != nil {
-		return nil, nil, fmt.Errorf("SMTP 连接失败: %w", err)
+		return nil, nil, fmt.Errorf("SMTP 连接失败（%w）: %v", ErrConnection, err)
 	}
 	var client *smtp.Client
 	if settings.SMTPSecurity == mail.SecurityStartTLS {
 		client, err = smtp.NewClientStartTLS(s.conn, g.tlsConfig(settings.SMTPHost))
 		if err != nil {
 			s.close()
-			return nil, nil, fmt.Errorf("SMTP STARTTLS 失败: %w", err)
+			return nil, nil, fmt.Errorf("SMTP STARTTLS 失败（%w）: %v", ErrConnection, err)
 		}
 		if deadline, ok := s.ctx.Deadline(); ok {
 			_ = s.conn.SetDeadline(deadline)

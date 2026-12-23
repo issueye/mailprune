@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"mime"
 	stdmail "net/mail"
 	"os"
@@ -39,15 +40,22 @@ type DraftInput struct {
 }
 
 // ParseAddresses parses a comma/semicolon separated address list,
-// accepting "Name <addr>" and bare addresses. Empty input is empty.
+// accepting "Name <addr>" (quoted names may contain commas:
+// "Doe, John" <a@b>) and bare addresses. Empty input is empty.
 func ParseAddresses(s string) ([]mail.Address, error) {
-	s = strings.TrimSpace(strings.ReplaceAll(s, ";", ","))
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, nil
 	}
 	parsed, err := stdmail.ParseAddressList(s)
 	if err != nil {
-		return nil, fmt.Errorf("地址格式不正确: %s", s)
+		// Semicolons as separators (Outlook habit): retry with
+		// them as commas, but only outside quoted display names
+		// so a name containing ';' survives intact.
+		parsed, err = stdmail.ParseAddressList(semicolonsToCommas(s))
+		if err != nil {
+			return nil, fmt.Errorf("地址格式不正确: %s", s)
+		}
 	}
 	out := make([]mail.Address, 0, len(parsed))
 	for _, addr := range parsed {
@@ -57,6 +65,30 @@ func ParseAddresses(s string) ([]mail.Address, error) {
 		out = append(out, mail.Address{Name: addr.Name, Addr: addr.Address})
 	}
 	return out, nil
+}
+
+// semicolonsToCommas rewrites ';' separators to ',' outside quoted
+// strings (backslash escapes honored inside quotes).
+func semicolonsToCommas(s string) string {
+	var b strings.Builder
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inQuote && c == '\\' && i+1 < len(s):
+			b.WriteByte(c)
+			i++
+			b.WriteByte(s[i])
+		case c == '"':
+			inQuote = !inQuote
+			b.WriteByte(c)
+		case c == ';' && !inQuote:
+			b.WriteByte(',')
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func formatAddresses(addrs []mail.Address) string {
@@ -95,6 +127,14 @@ func (s *Service) outgoing(account store.Account, input DraftInput) (mail.Outgoi
 	}
 	var total int64
 	for _, att := range input.Attachments {
+		// Bound before reading: attachment bytes ride in memory
+		// into the MIME build, so the cap is checked on the file
+		// size first, never after loading an oversized file.
+		if info, err := os.Stat(s.attachmentPath(att.StoragePath)); err == nil &&
+			total+info.Size() > MaxAttachmentTotal {
+			return mail.Outgoing{}, fmt.Errorf("附件总大小超过 %d MB 上限",
+				MaxAttachmentTotal>>20)
+		}
 		data, err := os.ReadFile(s.attachmentPath(att.StoragePath))
 		if err != nil {
 			return mail.Outgoing{}, fmt.Errorf("附件 %s 读取失败: %w", att.Filename, err)
@@ -223,13 +263,21 @@ func (s *Service) AddComposeAttachment(path string) (store.DraftAttachment, erro
 		return store.DraftAttachment{}, fmt.Errorf("附件 %s 超过 %d MB 上限",
 			filepath.Base(path), MaxAttachmentTotal>>20)
 	}
-	data, err := os.ReadFile(path)
+	src, err := os.Open(path)
 	if err != nil {
 		return store.DraftAttachment{}, err
 	}
-	relPath, err := s.storeAttachmentBytes(data)
+	defer func() { _ = src.Close() }()
+	relPath, digest, size, err := s.storeAttachmentStream(
+		func(w io.Writer) (int64, error) {
+			return io.Copy(w, io.LimitReader(src, MaxAttachmentTotal+1))
+		})
 	if err != nil {
 		return store.DraftAttachment{}, err
+	}
+	if size > MaxAttachmentTotal {
+		return store.DraftAttachment{}, fmt.Errorf("附件 %s 超过 %d MB 上限",
+			filepath.Base(path), MaxAttachmentTotal>>20)
 	}
 	mimeType := mime.TypeByExtension(filepath.Ext(path))
 	if mimeType == "" {
@@ -238,7 +286,8 @@ func (s *Service) AddComposeAttachment(path string) (store.DraftAttachment, erro
 	return store.DraftAttachment{
 		Filename:    SafeFilename(filepath.Base(path)),
 		MimeType:    mimeType,
-		Size:        info.Size(),
+		Size:        size,
+		SHA256:      digest,
 		StoragePath: relPath,
 	}, nil
 }
@@ -271,13 +320,19 @@ func quoteBody(msg store.Message) string {
 
 // ReplyInput builds a reply (or reply-all) draft for a message. The
 // sending account is the message's own account, so unified-view replies
-// never go out under the wrong identity.
+// never go out under the wrong identity. The reply goes to Reply-To
+// when the sender set one (mailing lists, no-reply senders with a
+// monitored reply address), falling back to From.
 func (s *Service) ReplyInput(msg store.Message, all bool) DraftInput {
 	account, _ := s.store.GetAccount(msg.AccountID)
 	self := strings.ToLower(account.Settings.Email)
+	replyTo := mail.Address{Name: msg.Message.FromName, Addr: msg.Message.FromAddr}
+	if msg.Message.ReplyToAddr != "" {
+		replyTo = mail.Address{Name: msg.Message.ReplyToName, Addr: msg.Message.ReplyToAddr}
+	}
 	input := DraftInput{
 		AccountID:  msg.AccountID,
-		To:         mail.Address{Name: msg.Message.FromName, Addr: msg.Message.FromAddr}.String(),
+		To:         replyTo.String(),
 		Subject:    replySubject(msg.Message.Subject, "Re: "),
 		Body:       quoteBody(msg),
 		InReplyTo:  msg.Message.MessageID,
@@ -285,6 +340,7 @@ func (s *Service) ReplyInput(msg store.Message, all bool) DraftInput {
 	}
 	if all {
 		seen := map[string]bool{self: true,
+			strings.ToLower(replyTo.Addr):         true,
 			strings.ToLower(msg.Message.FromAddr): true}
 		var cc []string
 		for _, list := range []string{msg.Message.ToAddrs, msg.Message.CcAddrs} {

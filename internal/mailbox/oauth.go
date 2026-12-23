@@ -73,7 +73,11 @@ func (s *Service) credential(ctx context.Context, accountID int64) (string, erro
 		return "", err
 	}
 	if account.Settings.AuthKind != mail.AuthOAuth2 {
-		return s.store.Secret(accountID)
+		secret, err := s.store.Secret(accountID)
+		if err != nil && errors.Is(err, store.ErrDecrypt) {
+			s.markDecryptFailed(accountID, err)
+		}
+		return secret, err
 	}
 	if access, ok := s.cachedToken(accountID); ok {
 		return access, nil
@@ -117,11 +121,22 @@ func (s *Service) refreshToken(ctx context.Context, account store.Account) (stri
 	}
 	refresh, err := s.store.OAuthRefresh(accountID)
 	if err != nil {
+		if errors.Is(err, store.ErrDecrypt) {
+			// Key mismatch is not an authorization problem:
+			// re-authorizing would encrypt the new token under
+			// the wrong key too. Surface it as-is.
+			s.markDecryptFailed(accountID, err)
+			return "", err
+		}
 		s.markNeedsReauth(accountID)
 		return "", fmt.Errorf("%w（%v）", ErrNeedsReauth, err)
 	}
 	clientSecret, err := s.store.OAuthClientSecret(accountID)
 	if err != nil {
+		if errors.Is(err, store.ErrDecrypt) {
+			s.markDecryptFailed(accountID, err)
+			return "", err
+		}
 		s.markNeedsReauth(accountID)
 		return "", fmt.Errorf("%w（%v）", ErrNeedsReauth, err)
 	}
@@ -154,6 +169,15 @@ func (s *Service) refreshToken(ctx context.Context, account store.Account) (stri
 	}
 	s.cacheToken(accountID, tokens.AccessToken, tokens.ExpiresAt)
 	return tokens.AccessToken, nil
+}
+
+// markDecryptFailed stamps the account status with the decrypt
+// failure so the UI shows it instead of a generic sync error.
+func (s *Service) markDecryptFailed(accountID int64, err error) {
+	prev := s.statusOf(accountID)
+	s.setStatus(accountID, SyncStatus{
+		State: SyncFailed, LastSyncAt: prev.LastSyncAt, Err: err.Error(),
+	})
 }
 
 func (s *Service) markNeedsReauth(accountID int64) {
@@ -300,10 +324,12 @@ func (s *Service) ReauthorizeOAuth(ctx context.Context, accountID int64, clientI
 		return err
 	}
 	s.cacheToken(accountID, tokens.AccessToken, tokens.ExpiresAt)
+	unlock := s.syncLocks.lock(accountID)
 	s.setStatus(accountID, SyncStatus{State: SyncNever})
 	// The worker may be sitting in credential-failure backoff; wake
 	// it (or start it) so background sync recovers immediately.
 	s.ensureWorker(accountID)
 	s.kickWorker(accountID)
+	unlock()
 	return nil
 }

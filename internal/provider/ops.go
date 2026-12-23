@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -35,8 +36,19 @@ func (g *Generic) ApplyOps(ctx context.Context, settings mail.Settings, secret s
 	outcomes := make([]mail.OpOutcome, len(ops))
 	selected := ""
 	var selectedValidity uint32
+	stopped := false
 	for i, op := range ops {
+		if stopped {
+			// Strict FIFO: a transiently failed op blocks the
+			// queue behind it. Later ops are not attempted (and
+			// must not be charged an attempt) until it lands.
+			outcomes[i] = mail.OpOutcome{Status: mail.OpDeferred}
+			continue
+		}
 		outcomes[i], selected, selectedValidity = g.applyOp(client, settings, op, selected, selectedValidity)
+		if outcomes[i].Status == mail.OpFailed {
+			stopped = true
+		}
 	}
 	return outcomes, nil
 }
@@ -51,13 +63,17 @@ func (g *Generic) applyOp(client *imapclient.Client, settings mail.Settings, op 
 			selected, selectedValidity
 	}
 	failed := func(err error) (mail.OpOutcome, string, uint32) {
-		return mail.OpOutcome{Status: mail.OpFailed, Err: err.Error()}, selected, selectedValidity
+		return mail.OpOutcome{Status: mail.OpFailed, Err: err.Error(),
+			Connection: IsConnectionError(err)}, selected, selectedValidity
 	}
 	applied := mail.OpOutcome{Status: mail.OpApplied}
 
 	if selected != op.Folder {
 		sel, err := client.Select(op.Folder, nil).Wait()
 		if err != nil {
+			if IsConnectionError(err) {
+				return failed(annotateSelectError(op.Folder, err))
+			}
 			return conflict("%v", annotateSelectError(op.Folder, err))
 		}
 		selected, selectedValidity = op.Folder, sel.UIDValidity
@@ -76,6 +92,33 @@ func (g *Generic) applyOp(client *imapclient.Client, settings mail.Settings, op 
 		return failed(fmt.Errorf("IMAP 检查邮件存在失败: %w", err))
 	}
 	if len(found) == 0 {
+		// A retry that finds the source gone may be looking at its
+		// own previous success whose response was lost: a purge's
+		// goal state is reached, and a move whose Message-ID is
+		// already in the target has landed. Only a first attempt
+		// (or a target without the message) is a plain conflict.
+		if op.Kind == mail.OpPurge && op.Attempts > 0 {
+			return applied, selected, selectedValidity
+		}
+		if isMoveKind(op.Kind) && op.MessageID != "" &&
+			(op.CopyDone || op.Attempts > 0) {
+			target, terr := moveTarget(client, settings, op)
+			if terr != nil {
+				return failed(terr)
+			}
+			if target != "" && target != op.Folder {
+				present, serr := targetHasMessage(client, target, op.MessageID)
+				// targetHasMessage leaves the target selected;
+				// force a reselect of the source next time.
+				selected, selectedValidity = "", 0
+				if serr != nil {
+					return failed(serr)
+				}
+				if present {
+					return applied, selected, selectedValidity
+				}
+			}
+		}
 		return conflict("邮件已不在 %s（可能已被其他客户端移动或删除）", op.Folder)
 	}
 
@@ -105,24 +148,15 @@ func (g *Generic) applyOp(client *imapclient.Client, settings mail.Settings, op 
 		if !client.Caps().Has(imap.CapUIDPlus) {
 			return conflict("服务器不支持 UIDPLUS，拒绝裸 EXPUNGE 以免误删其他已删除邮件；邮件保留在 %s", op.Folder)
 		}
-		store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true,
-			Flags: []imap.Flag{imap.FlagDeleted}}
-		if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
-			return failed(fmt.Errorf("IMAP 标记删除失败: %w", err))
-		}
-		if err := client.UIDExpunge(uidSet).Close(); err != nil {
+		if err := expungeUID(client, uidSet); err != nil {
 			return failed(fmt.Errorf("IMAP EXPUNGE 失败: %w", err))
 		}
 		return applied, selected, selectedValidity
 
 	default: // move / delete / archive
-		target := op.TargetFolder
-		if target == "" && op.TargetSpecial != mail.SpecialNone {
-			resolved, err := resolveSpecial(client, settings.ProviderKind, op.TargetSpecial)
-			if err != nil {
-				return failed(err)
-			}
-			target = resolved
+		target, err := moveTarget(client, settings, op)
+		if err != nil {
+			return failed(err)
 		}
 		if target == "" {
 			return conflict("找不到目标文件夹（%s），服务器上可能没有对应特殊文件夹", op.TargetSpecial)
@@ -137,11 +171,53 @@ func (g *Generic) applyOp(client *imapclient.Client, settings mail.Settings, op 
 		if !exists {
 			return conflict("目标文件夹 %s 不存在", target)
 		}
-		if err := moveMessage(client, uidSet, target); err != nil {
+		// Idempotent move: if the target already holds this
+		// Message-ID, an earlier attempt (or another client)
+		// already copied it there — finish by removing the
+		// source instead of COPYing a duplicate. This is what
+		// makes COPY-then-fail retries safe.
+		if op.MessageID != "" {
+			present, serr := targetHasMessage(client, target, op.MessageID)
+			selected, selectedValidity = "", 0
+			if serr != nil {
+				return failed(serr)
+			}
+			if present {
+				if !client.Caps().Has(imap.CapUIDPlus) && !client.Caps().Has(imap.CapMove) {
+					return conflict("目标文件夹 %s 已有该邮件，但服务器不支持 MOVE/UIDPLUS，无法安全移除源邮件；源邮件保留在 %s", target, op.Folder)
+				}
+				if _, err := client.Select(op.Folder, nil).Wait(); err != nil {
+					if IsConnectionError(err) {
+						return failed(annotateSelectError(op.Folder, err))
+					}
+					return conflict("%v", annotateSelectError(op.Folder, err))
+				}
+				selected = op.Folder
+				if err := expungeUID(client, uidSet); err != nil {
+					outcome, sel, validity := failed(fmt.Errorf("IMAP 移除源邮件失败: %w", err))
+					outcome.Copied = true
+					return outcome, sel, validity
+				}
+				return applied, selected, selectedValidity
+			}
+			// Not in the target: reselect the source and move.
+			sel, err := client.Select(op.Folder, nil).Wait()
+			if err != nil {
+				if IsConnectionError(err) {
+					return failed(annotateSelectError(op.Folder, err))
+				}
+				return conflict("%v", annotateSelectError(op.Folder, err))
+			}
+			selected, selectedValidity = op.Folder, sel.UIDValidity
+		}
+		copied, err := moveMessage(client, uidSet, target)
+		if err != nil {
 			if err == errNoSafeMove {
 				return conflict("服务器不支持 MOVE/UIDPLUS，无法安全移动到 %s（裸 EXPUNGE 会误删其他已删除邮件）；邮件保留在 %s", target, op.Folder)
 			}
-			return failed(fmt.Errorf("IMAP 移动到 %s 失败: %w", target, err))
+			outcome, sel, validity := failed(fmt.Errorf("IMAP 移动到 %s 失败: %w", target, err))
+			outcome.Copied = copied
+			return outcome, sel, validity
 		}
 		return applied, selected, selectedValidity
 	}
@@ -190,6 +266,52 @@ func folderExists(client *imapclient.Client, name string) (bool, error) {
 	return false, nil
 }
 
+func isMoveKind(kind mail.OpKind) bool {
+	return kind == mail.OpMove || kind == mail.OpDelete || kind == mail.OpArchive
+}
+
+// moveTarget resolves a move op's destination folder name.
+func moveTarget(client *imapclient.Client, settings mail.Settings, op mail.RemoteOp) (string, error) {
+	target := op.TargetFolder
+	if target == "" && op.TargetSpecial != mail.SpecialNone {
+		resolved, err := resolveSpecial(client, settings.ProviderKind, op.TargetSpecial)
+		if err != nil {
+			return "", err
+		}
+		target = resolved
+	}
+	return target, nil
+}
+
+// targetHasMessage reports whether folder already contains a
+// message with this Message-ID (UID SEARCH on the header). It
+// leaves folder selected read-only; callers reselect as needed.
+func targetHasMessage(client *imapclient.Client, folder, messageID string) (bool, error) {
+	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		return false, annotateSelectError(folder, err)
+	}
+	data, err := client.UIDSearch(&imap.SearchCriteria{
+		Header: []imap.SearchCriteriaHeaderField{
+			{Key: "Message-Id", Value: strings.Trim(messageID, "<>")},
+		},
+	}, nil).Wait()
+	if err != nil {
+		return false, fmt.Errorf("IMAP 检查目标文件夹已有邮件失败: %w", err)
+	}
+	return len(data.AllUIDs()) > 0, nil
+}
+
+// expungeUID marks one UID \Deleted and UID EXPUNGEs it. Callers
+// check UIDPLUS first; this never falls back to a bare EXPUNGE.
+func expungeUID(client *imapclient.Client, uidSet imap.UIDSet) error {
+	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true,
+		Flags: []imap.Flag{imap.FlagDeleted}}
+	if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
+		return err
+	}
+	return client.UIDExpunge(uidSet).Close()
+}
+
 // errNoSafeMove means the server offers neither MOVE nor UIDPLUS, so
 // a move could only finish with a bare EXPUNGE.
 var errNoSafeMove = fmt.Errorf("provider: no safe move (MOVE/UIDPLUS unsupported)")
@@ -200,21 +322,22 @@ var errNoSafeMove = fmt.Errorf("provider: no safe move (MOVE/UIDPLUS unsupported
 // for the previous one, and the source is only marked \Deleted after
 // the COPY is confirmed. Without UIDPLUS the fallback is refused
 // outright rather than finishing with a bare EXPUNGE.
-func moveMessage(client *imapclient.Client, uidSet imap.UIDSet, target string) error {
+// moveMessage returns copied=true when the COPY into the target was
+// confirmed but removing the source then failed, so the caller can
+// persist that fact and the retry will not duplicate the copy.
+func moveMessage(client *imapclient.Client, uidSet imap.UIDSet, target string) (bool, error) {
 	if client.Caps().Has(imap.CapMove) {
 		_, err := client.Move(uidSet, target).Wait()
-		return err
+		return false, err
 	}
 	if !client.Caps().Has(imap.CapUIDPlus) {
-		return errNoSafeMove
+		return false, errNoSafeMove
 	}
 	if _, err := client.Copy(uidSet, target).Wait(); err != nil {
-		return err // source untouched: nothing was marked or expunged
+		return false, err // source untouched: nothing was marked or expunged
 	}
-	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true,
-		Flags: []imap.Flag{imap.FlagDeleted}}
-	if _, err := client.Store(uidSet, store, nil).Collect(); err != nil {
-		return err
+	if err := expungeUID(client, uidSet); err != nil {
+		return true, err
 	}
-	return client.UIDExpunge(uidSet).Close()
+	return true, nil
 }

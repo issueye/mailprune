@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -63,7 +64,8 @@ func (s *Service) specialFolder(ctx context.Context, account store.Account,
 // network), then best-effort syncs it to the Drafts folder. A sync
 // failure leaves the draft dirty for the next round, not lost.
 func (s *Service) SaveDraft(ctx context.Context, input DraftInput) (store.Draft, error) {
-	if _, err := s.store.GetAccount(input.AccountID); err != nil {
+	account, err := s.store.GetAccount(input.AccountID)
+	if err != nil {
 		return store.Draft{}, err
 	}
 	// Validate addresses that are present; a draft may be incomplete.
@@ -74,18 +76,26 @@ func (s *Service) SaveDraft(ctx context.Context, input DraftInput) (store.Draft,
 	}
 	// Switching the From account mid-draft starts a fresh draft; the
 	// old account's server copy must not be hijacked or deleted.
+	messageID := ""
 	if input.ID != 0 {
-		if prev, err := s.store.GetDraft(input.ID); err == nil &&
-			prev.AccountID != input.AccountID {
-			input.ID = 0
+		if prev, err := s.store.GetDraft(input.ID); err == nil {
+			if prev.AccountID != input.AccountID {
+				input.ID = 0
+			} else {
+				messageID = prev.MessageID
+			}
 		}
+	}
+	if messageID == "" {
+		// One stable identity for every server copy of this draft.
+		messageID = newMessageID(account.Settings.Email)
 	}
 	draft, err := s.store.SaveDraft(store.Draft{
 		ID: input.ID, AccountID: input.AccountID,
 		To: input.To, Cc: input.Cc, Bcc: input.Bcc,
 		Subject: input.Subject, Body: input.Body,
 		InReplyTo: input.InReplyTo, References: input.References,
-		Attachments: input.Attachments,
+		Attachments: input.Attachments, MessageID: messageID,
 	})
 	if err != nil {
 		return store.Draft{}, err
@@ -100,8 +110,24 @@ func (s *Service) SaveDraft(ctx context.Context, input DraftInput) (store.Draft,
 }
 
 // syncDraft APPENDs the current draft to the Drafts folder and deletes
-// the previous server copy. Local state stays authoritative.
+// the previous server copy. Local state stays authoritative. It
+// serializes per draft: autosave, the post-sync dirty sweep and a
+// delete racing each other must not APPEND duplicate copies or
+// delete a copy the other just made current.
 func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
+	unlock := s.draftLocks.lock(draft.ID)
+	defer unlock()
+	// Re-read under the lock: the caller's snapshot may be stale
+	// (already synced by a racing autosave, edited since, or
+	// deleted). A clean draft with a server copy needs no APPEND.
+	fresh, err := s.store.GetDraft(draft.ID)
+	if err != nil {
+		return nil // deleted meanwhile; nothing to sync
+	}
+	draft = fresh
+	if !draft.Dirty && draft.RemoteUID != 0 {
+		return nil
+	}
 	sender, err := s.sender()
 	if err != nil {
 		return err
@@ -123,6 +149,7 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	if err != nil {
 		return err
 	}
+	out.MessageID = draft.MessageID
 	raw, _, err := buildMIME(out, true)
 	if err != nil {
 		return err
@@ -142,10 +169,13 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	}
 	if draft.RemoteUID != 0 && draft.RemoteFolder != "" &&
 		!(draft.RemoteFolder == folder && draft.RemoteUID == uid) {
-		// Best effort: a leftover old copy is untidy, not incorrect —
-		// the local draft and the new APPEND are the truth.
+		// The old copy must go; if the delete fails it is
+		// tombstoned and retried after the next sync instead of
+		// lingering as an orphan duplicate in Drafts.
 		if err := sender.DeleteMessage(ctx, account.Settings, secret,
 			draft.RemoteFolder, draft.RemoteUID); err != nil {
+			_ = s.store.AddDraftTombstone(draft.AccountID,
+				draft.RemoteFolder, draft.RemoteUID)
 			s.log.Warn("Old draft copy not deleted", map[string]any{
 				"draft": draft.ID, "error": err.Error()})
 		}
@@ -157,8 +187,9 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	if !alive {
 		// The draft was deleted (or sent) while the APPEND was in
 		// flight: remove the copy just appended so no server-side
-		// draft is left behind.
+		// draft is left behind (tombstoned if that delete fails).
 		if err := sender.DeleteMessage(ctx, account.Settings, secret, folder, uid); err != nil {
+			_ = s.store.AddDraftTombstone(draft.AccountID, folder, uid)
 			s.log.Warn("Orphan draft copy not deleted", map[string]any{
 				"draft": draft.ID, "error": err.Error()})
 		}
@@ -169,6 +200,7 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 // SyncDirtyDrafts retries server sync for dirty drafts (called after a
 // successful account sync, when connectivity is proven).
 func (s *Service) SyncDirtyDrafts(ctx context.Context, accountID int64) {
+	s.cleanDraftTombstones(ctx, accountID)
 	drafts, err := s.store.DirtyDrafts(accountID)
 	if err != nil {
 		return
@@ -185,13 +217,61 @@ func (s *Service) SyncDirtyDrafts(ctx context.Context, accountID int64) {
 	}
 }
 
+// cleanDraftTombstones retries owed server-draft deletions (draft
+// deleted locally while offline, old copy delete failed, …) now
+// that connectivity is proven. Failures stay tombstoned for the
+// next round; the copies stay hidden from the drafts list.
+func (s *Service) cleanDraftTombstones(ctx context.Context, accountID int64) {
+	tombs, err := s.store.DraftTombstones(accountID)
+	if err != nil || len(tombs) == 0 {
+		return
+	}
+	sender, err := s.sender()
+	if err != nil {
+		return
+	}
+	account, err := s.store.GetAccount(accountID)
+	if err != nil {
+		return
+	}
+	secret, err := s.credential(ctx, accountID)
+	if err != nil {
+		return
+	}
+	for _, tomb := range tombs {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := sender.DeleteMessage(ctx, account.Settings, secret,
+			tomb.FolderName, tomb.UID); err != nil {
+			s.log.Warn("Draft tombstone cleanup deferred", map[string]any{
+				"account": accountID, "error": err.Error()})
+			return
+		}
+		_ = s.store.ClearDraftTombstone(tomb.AccountID, tomb.FolderName, tomb.UID)
+	}
+}
+
+// DraftTombstones lists owed server-draft deletions so the UI can
+// hide those copies; accountID 0 is all accounts.
+func (s *Service) DraftTombstones(ctx context.Context, accountID int64) ([]store.DraftTombstone, error) {
+	return s.store.DraftTombstones(accountID)
+}
+
 // Drafts lists local drafts; accountID 0 is all accounts.
 func (s *Service) Drafts(ctx context.Context, accountID int64) ([]store.Draft, error) {
 	return s.store.ListDrafts(accountID)
 }
 
-// DeleteDraft removes a draft locally and best-effort on the server.
+// DeleteDraft removes a draft locally and on the server. It
+// serializes with syncDraft for the same draft, so it always sees
+// (and deletes) the current server copy, never a stale one while a
+// newer copy lands behind it. A remote delete that cannot be
+// confirmed (offline) is tombstoned and retried after sync; the
+// copy stays hidden meanwhile instead of resurfacing as an orphan.
 func (s *Service) DeleteDraft(ctx context.Context, id int64) error {
+	unlock := s.draftLocks.lock(id)
+	defer unlock()
 	draft, err := s.store.GetDraft(id)
 	if err != nil {
 		return err
@@ -199,17 +279,134 @@ func (s *Service) DeleteDraft(ctx context.Context, id int64) error {
 	if err := s.store.DeleteDraft(id); err != nil {
 		return err
 	}
-	if draft.RemoteUID != 0 && draft.RemoteFolder != "" {
-		if sender, err := s.sender(); err == nil {
-			if account, err := s.store.GetAccount(draft.AccountID); err == nil {
-				if secret, err := s.credential(ctx, draft.AccountID); err == nil {
-					_ = sender.DeleteMessage(ctx, account.Settings, secret,
-						draft.RemoteFolder, draft.RemoteUID)
-				}
+	s.deleteRemoteDraft(ctx, draft)
+	return nil
+}
+
+// deleteRemoteDraft deletes a draft's server copy, tombstoning it
+// when the delete cannot be confirmed.
+func (s *Service) deleteRemoteDraft(ctx context.Context, draft store.Draft) {
+	if draft.RemoteUID == 0 || draft.RemoteFolder == "" {
+		return
+	}
+	sender, err := s.sender()
+	if err == nil {
+		var account store.Account
+		if account, err = s.store.GetAccount(draft.AccountID); err == nil {
+			var secret string
+			if secret, err = s.credential(ctx, draft.AccountID); err == nil {
+				err = sender.DeleteMessage(ctx, account.Settings, secret,
+					draft.RemoteFolder, draft.RemoteUID)
 			}
 		}
 	}
-	return nil
+	if err != nil {
+		_ = s.store.AddDraftTombstone(draft.AccountID,
+			draft.RemoteFolder, draft.RemoteUID)
+		s.log.Warn("Draft server copy deletion deferred", map[string]any{
+			"draft": draft.ID, "error": err.Error()})
+		return
+	}
+	_ = s.store.ClearDraftTombstone(draft.AccountID,
+		draft.RemoteFolder, draft.RemoteUID)
+}
+
+// deleteDraftAfterSend removes the draft a delivered message came
+// from — but only if it was not edited after the send was queued.
+// Newer edits are a live draft again and must survive delivery.
+func (s *Service) deleteDraftAfterSend(ctx context.Context, draftID, queuedUpdatedAt int64) {
+	if draftID == 0 {
+		return
+	}
+	unlock := s.draftLocks.lock(draftID)
+	defer unlock()
+	draft, err := s.store.GetDraft(draftID)
+	if err != nil {
+		return
+	}
+	deleted, err := s.store.DeleteDraftIfUnchanged(draftID, queuedUpdatedAt)
+	if err != nil || !deleted {
+		if err == nil {
+			s.log.Info("Draft edited after queueing; kept after send",
+				map[string]any{"draft": draftID})
+		}
+		return
+	}
+	s.deleteRemoteDraft(ctx, draft)
+}
+
+// OpenRemoteDraft opens a Drafts-folder message (typically created
+// by another client) for editing: it links a local draft to the
+// server copy — reopening the same copy returns the same local
+// draft — carrying To/Cc/Bcc, subject, body and attachments.
+// Saving then replaces the server copy through the normal draft
+// sync. Attachment failures ride in the returned note. The body is
+// the text form; an HTML-only draft loses its markup (the client
+// has no HTML editor).
+func (s *Service) OpenRemoteDraft(ctx context.Context, messageID int64) (DraftInput, string, error) {
+	message, err := s.store.GetMessageSummary(messageID)
+	if err != nil {
+		return DraftInput{}, "", err
+	}
+	if message.FolderSpecial != mail.SpecialDrafts {
+		return DraftInput{}, "", fmt.Errorf("这封邮件不在草稿箱中")
+	}
+	if existing, err := s.store.DraftByRemote(message.AccountID,
+		message.FolderName, message.Message.UID); err == nil {
+		return draftInputOf(existing), "", nil
+	}
+	fresh, err := s.EnsureBody(ctx, messageID)
+	if err != nil {
+		// Offline with no body yet: still open with the envelope;
+		// the note says the body could not be loaded.
+		fresh = message
+	}
+	var notes []string
+	if err != nil {
+		notes = append(notes, "正文未能拉取（离线？）："+err.Error())
+	}
+	var attachments []store.DraftAttachment
+	for _, att := range fresh.Attachments {
+		downloaded, err := s.DownloadAttachment(ctx, att.ID)
+		if err != nil {
+			notes = append(notes, "附件 "+att.Meta.Filename+" 未能带上："+err.Error())
+			continue
+		}
+		attachments = append(attachments, store.DraftAttachment{
+			Filename:    att.Meta.Filename,
+			MimeType:    att.Meta.MimeType,
+			Size:        downloaded.Meta.Size,
+			SHA256:      downloaded.SHA256,
+			StoragePath: downloaded.StoragePath,
+		})
+	}
+	draft, err := s.store.InsertDraftLink(store.Draft{
+		AccountID:    message.AccountID,
+		To:           fresh.Message.ToAddrs,
+		Cc:           fresh.Message.CcAddrs,
+		Bcc:          fresh.Message.BccAddrs,
+		Subject:      fresh.Message.Subject,
+		Body:         fresh.Message.BodyText,
+		References:   fresh.Message.References,
+		Attachments:  attachments,
+		RemoteFolder: message.FolderName,
+		RemoteUID:    message.Message.UID,
+		MessageID:    fresh.Message.MessageID,
+	})
+	if err != nil {
+		return DraftInput{}, "", err
+	}
+	return draftInputOf(draft), strings.Join(notes, "；"), nil
+}
+
+func draftInputOf(draft store.Draft) DraftInput {
+	return DraftInput{
+		ID: draft.ID, AccountID: draft.AccountID,
+		To: draft.To, Cc: draft.Cc, Bcc: draft.Bcc,
+		Subject: draft.Subject, Body: draft.Body,
+		InReplyTo: draft.InReplyTo, References: draft.References,
+		Attachments: draft.Attachments,
+	}
 }
 
 // QueueSend validates, builds both raw copies and enqueues. Delivery
@@ -243,20 +440,26 @@ func (s *Service) QueueSend(ctx context.Context, input DraftInput) (store.Outbox
 		}
 	}
 	draftID := input.ID
+	var draftUpdatedAt int64
 	if draftID != 0 {
 		if prev, err := s.store.GetDraft(draftID); err != nil ||
 			prev.AccountID != input.AccountID {
 			draftID = 0
+		} else {
+			// Snapshot: delivery deletes the draft only if it
+			// was not edited after this queueing.
+			draftUpdatedAt = prev.UpdatedAt
 		}
 	}
 	item, err := s.store.EnqueueOutbox(store.OutboxItem{
-		AccountID:  input.AccountID,
-		DraftID:    draftID,
-		MessageID:  messageID,
-		Subject:    out.Subject,
-		Recipients: strings.Join(rcpts, ", "),
-		RawSend:    rawSend,
-		RawSent:    rawSent,
+		AccountID:      input.AccountID,
+		DraftID:        draftID,
+		DraftUpdatedAt: draftUpdatedAt,
+		MessageID:      messageID,
+		Subject:        out.Subject,
+		Recipients:     strings.Join(rcpts, ", "),
+		RawSend:        rawSend,
+		RawSent:        rawSent,
 	})
 	if err != nil {
 		return store.OutboxItem{}, err
@@ -294,11 +497,16 @@ func (s *Service) ProcessOutbox(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	accounts := map[int64]bool{}
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		s.processItem(ctx, item)
+		accounts[item.AccountID] = true
+	}
+	for accountID := range accounts {
+		s.notifyStateChanged(accountID)
 	}
 	return nil
 }
@@ -328,37 +536,45 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 	// downgrading a sent item to failed: a delivered message whose
 	// Sent APPEND is outstanding stays sent (append retry only) even
 	// when the account, credential or sender is currently broken.
-	setupErr := func(err error) {
+	setupErr := func(err error, retryable bool) {
 		if item.State == store.OutboxSent {
 			next := time.Now().Add(backoff(max(1, item.Attempts))).UnixMilli()
 			_ = s.store.FinishOutbox(item.ID, store.OutboxSent,
 				"已发送，但保存到已发送待重试："+err.Error(), next, false)
 			return
 		}
+		// A transient setup failure (offline token refresh) keeps
+		// its automatic retry; a permanent one (account gone,
+		// decrypt mismatch) parks for a human instead of looping.
+		next := int64(0)
+		if retryable {
+			next = time.Now().Add(connRetryDelay).UnixMilli()
+		}
 		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed,
-			err.Error(), 0, item.SentAppended)
+			err.Error(), next, item.SentAppended)
 	}
 	account, err := s.store.GetAccount(item.AccountID)
 	if err != nil {
-		setupErr(fmt.Errorf("账号不存在"))
+		setupErr(fmt.Errorf("账号不存在"), false)
 		return
 	}
 	secret, err := s.credential(ctx, item.AccountID)
 	if err != nil {
-		setupErr(err)
+		setupErr(err, !errors.Is(err, store.ErrDecrypt) &&
+			!errors.Is(err, ErrNeedsReauth))
 		return
 	}
 	sender, err := s.sender()
 	if err != nil {
-		setupErr(err)
+		setupErr(err, false)
 		return
 	}
 
 	if item.State == store.OutboxSent {
 		// Delivered already; only the Sent APPEND is outstanding.
 		// Never resend.
-		if s.appendSent(ctx, sender, account, secret, item) && item.DraftID != 0 {
-			_ = s.DeleteDraft(ctx, item.DraftID)
+		if s.appendSent(ctx, sender, account, secret, item) {
+			s.deleteDraftAfterSend(ctx, item.DraftID, item.DraftUpdatedAt)
 		}
 		return
 	}
@@ -386,6 +602,16 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 				"email": account.Settings.Email, "error": sendErr.Error()})
 			return
 		}
+		if provider.IsConnectionSend(sendErr) {
+			// Offline: the server was never reached, so this
+			// does not count as an attempt and the automatic
+			// retry budget survives any offline stretch.
+			next := time.Now().Add(connRetryDelay).UnixMilli()
+			_ = s.store.RequeueOutboxOffline(item.ID, sendErr.Error(), next)
+			s.log.Warn("Send deferred (offline)", map[string]any{
+				"email": account.Settings.Email, "error": sendErr.Error()})
+			return
+		}
 		next := int64(0)
 		if item.Attempts < maxSendAttempts {
 			next = time.Now().Add(backoff(item.Attempts)).UnixMilli()
@@ -402,11 +628,12 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 	// cause a resend; APPEND failure retries the APPEND only.
 	_ = s.store.FinishOutbox(item.ID, store.OutboxSent, "", 0, false)
 	item.State = store.OutboxSent
-	if s.appendSent(ctx, sender, account, secret, item) && item.DraftID != 0 {
-		_ = s.DeleteDraft(ctx, item.DraftID)
+	if s.appendSent(ctx, sender, account, secret, item) {
+		s.deleteDraftAfterSend(ctx, item.DraftID, item.DraftUpdatedAt)
 	}
+	// No subject in the log: subjects are mail content.
 	s.log.Info("Mail sent", map[string]any{
-		"email": account.Settings.Email, "subject": item.Subject})
+		"email": account.Settings.Email, "outbox": item.ID})
 }
 
 // appendSent APPENDs the Sent copy under a claim, so concurrent

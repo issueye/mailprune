@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -88,7 +89,9 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 	}
 
 	// On-demand attachment part, transfer-decoded.
-	data, err := g.FetchAttachment(ctx, settings, fake.Pass, "INBOX", uid2, "2", "base64")
+	var buf bytes.Buffer
+	_, err = g.FetchAttachment(ctx, settings, fake.Pass, "INBOX", uid2, "2", "base64", &buf)
+	data := buf.Bytes()
 	if err != nil || string(data) != "PDF" {
 		t.Fatalf("attachment = %q, %v", data, err)
 	}

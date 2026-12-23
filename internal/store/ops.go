@@ -20,25 +20,32 @@ const (
 
 // PendingOp is one queued local operation with its message snapshot.
 type PendingOp struct {
-	ID            int64
-	AccountID     int64
-	AccountEmail  string
-	MessageID     int64
-	Kind          mail.OpKind
-	FolderID      int64
-	FolderName    string
-	UID           uint32
-	UIDValidity   uint32
-	TargetFolder  string
-	TargetSpecial mail.SpecialUse
-	Subject       string
-	FromAddr      string
-	State         OpState
-	Attempts      int
-	LastError     string
-	NextRetryAt   int64
-	CreatedAt     int64
-	UpdatedAt     int64
+	ID           int64
+	AccountID    int64
+	AccountEmail string
+	// LocalMessageID is the local message row the op was queued
+	// from (0 once that row is gone); MessageID is the header
+	// Message-ID used for move idempotency.
+	LocalMessageID int64
+	Kind           mail.OpKind
+	FolderID       int64
+	FolderName     string
+	UID            uint32
+	UIDValidity    uint32
+	TargetFolder   string
+	TargetSpecial  mail.SpecialUse
+	// MessageID/CopyDone make move replay idempotent (see
+	// mail.RemoteOp).
+	MessageID   string
+	CopyDone    bool
+	Subject     string
+	FromAddr    string
+	State       OpState
+	Attempts    int
+	LastError   string
+	NextRetryAt int64
+	CreatedAt   int64
+	UpdatedAt   int64
 }
 
 // Remote converts the row to the protocol-neutral replay form.
@@ -46,22 +53,30 @@ func (op PendingOp) Remote() mail.RemoteOp {
 	return mail.RemoteOp{
 		Kind: op.Kind, Folder: op.FolderName, UID: op.UID,
 		UIDValidity: op.UIDValidity, TargetFolder: op.TargetFolder,
-		TargetSpecial: op.TargetSpecial,
+		TargetSpecial: op.TargetSpecial, MessageID: op.MessageID,
+		Attempts: op.Attempts, CopyDone: op.CopyDone,
 	}
 }
 
 const pendingOpColumns = `p.id, p.account_id, a.email, p.message_id, p.op,
 	p.folder_id, p.folder_name, p.uid, p.uid_validity, p.target_folder,
-	p.target_special, p.subject, p.from_addr, p.state, p.attempts,
-	p.last_error, p.next_retry_at, p.created_at, p.updated_at`
+	p.target_special, p.message_id_hdr, p.copy_done, p.subject, p.from_addr,
+	p.state, p.attempts, p.last_error, p.next_retry_at, p.created_at, p.updated_at`
 
 func scanPendingOp(row interface{ Scan(...any) error }) (PendingOp, error) {
 	var op PendingOp
-	err := row.Scan(&op.ID, &op.AccountID, &op.AccountEmail, &op.MessageID,
+	var copyDone int
+	// MessageID (local row) is scanned into a throwaway-named field
+	// first; the header Message-ID rides in op.MessageID below.
+	var localMessageID int64
+	err := row.Scan(&op.ID, &op.AccountID, &op.AccountEmail, &localMessageID,
 		&op.Kind, &op.FolderID, &op.FolderName, &op.UID, &op.UIDValidity,
-		&op.TargetFolder, &op.TargetSpecial, &op.Subject, &op.FromAddr,
+		&op.TargetFolder, &op.TargetSpecial, &op.MessageID, &copyDone,
+		&op.Subject, &op.FromAddr,
 		&op.State, &op.Attempts, &op.LastError, &op.NextRetryAt,
 		&op.CreatedAt, &op.UpdatedAt)
+	op.LocalMessageID = localMessageID
+	op.CopyDone = copyDone != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return PendingOp{}, ErrNotFound
 	}
@@ -98,11 +113,12 @@ func (s *Store) EnqueueOp(op PendingOp) (PendingOp, error) {
 	now := time.Now().UnixMilli()
 	res, err := tx.Exec(`INSERT INTO pending_ops
 		(account_id, message_id, op, folder_id, folder_name, uid, uid_validity,
-		 target_folder, target_special, subject, from_addr, state, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-		op.AccountID, op.MessageID, op.Kind, op.FolderID, op.FolderName,
+		 target_folder, target_special, message_id_hdr, subject, from_addr,
+		 state, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		op.AccountID, op.LocalMessageID, op.Kind, op.FolderID, op.FolderName,
 		op.UID, op.UIDValidity, op.TargetFolder, op.TargetSpecial,
-		op.Subject, op.FromAddr, now, now)
+		op.MessageID, op.Subject, op.FromAddr, now, now)
 	if err != nil {
 		return PendingOp{}, fmt.Errorf("store: enqueue op: %w", err)
 	}
@@ -115,7 +131,7 @@ func (s *Store) EnqueueOp(op PendingOp) (PendingOp, error) {
 	var wasSeen int
 	var msgFolderID int64
 	if err := tx.QueryRow(`SELECT seen, folder_id FROM messages WHERE id=?`,
-		op.MessageID).Scan(&wasSeen, &msgFolderID); err == nil {
+		op.LocalMessageID).Scan(&wasSeen, &msgFolderID); err == nil {
 		adjust := func(folderID int64, dTotal, dUnread int) {
 			_, _ = tx.Exec(`UPDATE folders SET
 				server_total=MAX(0, server_total+?),
@@ -159,13 +175,13 @@ func (s *Store) EnqueueOp(op PendingOp) (PendingOp, error) {
 	switch op.Kind {
 	case mail.OpMarkSeen, mail.OpMarkUnseen:
 		_, err = tx.Exec(`UPDATE messages SET seen=? WHERE id=?`,
-			boolToInt(op.Kind == mail.OpMarkSeen), op.MessageID)
+			boolToInt(op.Kind == mail.OpMarkSeen), op.LocalMessageID)
 	case mail.OpFlag, mail.OpUnflag:
 		_, err = tx.Exec(`UPDATE messages SET flagged=? WHERE id=?`,
-			boolToInt(op.Kind == mail.OpFlag), op.MessageID)
+			boolToInt(op.Kind == mail.OpFlag), op.LocalMessageID)
 	default: // move / delete / archive / purge: the row leaves this folder now
-		if _, err = tx.Exec(`DELETE FROM messages_fts WHERE rowid=?`, op.MessageID); err == nil {
-			_, err = tx.Exec(`DELETE FROM messages WHERE id=?`, op.MessageID)
+		if _, err = tx.Exec(`DELETE FROM messages_fts WHERE rowid=?`, op.LocalMessageID); err == nil {
+			_, err = tx.Exec(`DELETE FROM messages WHERE id=?`, op.LocalMessageID)
 		}
 	}
 	if err != nil {
@@ -210,13 +226,18 @@ func (s *Store) ListPendingOps(accountID int64) ([]PendingOp, error) {
 	return out, rows.Err()
 }
 
-// DuePendingOps returns one account's replayable operations in order:
-// pending and past their backoff. Conflicts never auto-replay.
+// DuePendingOps returns one account's replayable operations as a
+// strict FIFO prefix: pending ops in queue order, stopping at the
+// first one still in backoff. A later op therefore never overtakes
+// an earlier backed-off one (mark-seen then move, delete then
+// re-flag, … must land in the order the user did them). Conflicted
+// ops are terminal until a human acts and do not block the queue
+// behind them.
 func (s *Store) DuePendingOps(accountID, nowMs int64) ([]PendingOp, error) {
 	rows, err := s.db.Query(`SELECT `+pendingOpColumns+`
 		FROM pending_ops p JOIN accounts a ON a.id=p.account_id
-		WHERE p.account_id=? AND p.state='pending' AND p.next_retry_at<=?
-		ORDER BY p.id`, accountID, nowMs)
+		WHERE p.account_id=? AND p.state='pending'
+		ORDER BY p.id`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +247,9 @@ func (s *Store) DuePendingOps(accountID, nowMs int64) ([]PendingOp, error) {
 		op, err := scanPendingOp(rows)
 		if err != nil {
 			return nil, err
+		}
+		if op.NextRetryAt > nowMs {
+			break // head-of-line backoff blocks everything behind it
 		}
 		out = append(out, op)
 	}
@@ -243,14 +267,23 @@ func (s *Store) PendingOpCounts() (int, int, error) {
 
 // FinishOp records a replay outcome. Applied ops are deleted by the
 // caller via DeletePendingOp; this stamps failure/conflict state.
-func (s *Store) FinishOp(id int64, state OpState, lastErr string, nextRetryAt int64) error {
-	_, err := s.db.Exec(`UPDATE pending_ops SET state=?, attempts=attempts+1,
+// countAttempt=false is for connectivity failures: the op backs off
+// without burning one of its counted attempts, so being offline for
+// hours never parks it as a conflict. copyDone is sticky: once a
+// move's COPY is confirmed it stays recorded across retries.
+func (s *Store) FinishOp(id int64, state OpState, lastErr string,
+	nextRetryAt int64, countAttempt, copyDone bool) error {
+	_, err := s.db.Exec(`UPDATE pending_ops SET state=?,
+		attempts=attempts+?, copy_done=MAX(copy_done, ?),
 		last_error=?, next_retry_at=?, updated_at=? WHERE id=?`,
-		state, lastErr, nextRetryAt, time.Now().UnixMilli(), id)
+		state, boolToInt(countAttempt), boolToInt(copyDone),
+		lastErr, nextRetryAt, time.Now().UnixMilli(), id)
 	return err
 }
 
 // RetryPendingOp requeues a conflicted (or backed-off) op for replay.
+// copy_done is preserved: a manually retried move must still not
+// duplicate a copy an earlier attempt already made.
 func (s *Store) RetryPendingOp(id int64) error {
 	res, err := s.db.Exec(`UPDATE pending_ops SET state='pending', attempts=0,
 		next_retry_at=0, updated_at=? WHERE id=?`, time.Now().UnixMilli(), id)

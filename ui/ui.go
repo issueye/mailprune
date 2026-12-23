@@ -21,12 +21,16 @@ import (
 	"github.com/learningdog1/mailprune/internal/config"
 	"github.com/learningdog1/mailprune/internal/mail"
 	"github.com/learningdog1/mailprune/internal/mailbox"
-	"github.com/learningdog1/mailprune/internal/store"
 )
 
 type uiState struct {
 	app *app.App
 	win *mygo.Window
+	// badgeFn overrides the dock/taskbar badge setter in tests.
+	badgeFn func(int)
+	// refreshPending coalesces background state-change refreshes
+	// (sync rounds can land in bursts during partial backfill).
+	refreshPending bool
 
 	dark    bool
 	loaded  bool
@@ -36,14 +40,14 @@ type uiState struct {
 	// viewAccountID 0 is the unified view across accounts.
 	viewAccountID int64
 	switcherOpen  bool
-	folders       []store.Folder
+	folders       []mailbox.Folder
 	selectedSpec  mail.SpecialUse
 	selectedFold  int64
-	messages      []store.Message
+	messages      []mailbox.Message
 	// listLimit grows by pageSize on 加载更多; reset on view change.
 	listLimit     int
 	selectedMsg   int64
-	detail        *store.Message
+	detail        *mailbox.Message
 	detailOpen    bool // narrow window: detail replaces list
 	search        string
 	searchApplied string
@@ -58,11 +62,11 @@ type uiState struct {
 
 	// Offline write-back (P4).
 	showPending      bool
-	pendingOps       []store.PendingOp
+	pendingOps       []mailbox.PendingOp
 	multiSelect      bool
 	checked          map[int64]bool
 	confirmMsgDelete int64
-	moveTargets      []store.Folder
+	moveTargets      []mailbox.Folder
 	moveTargetsFor   int64
 
 	// Compose panel + drafts/outbox (P3).
@@ -75,7 +79,7 @@ type uiState struct {
 	cBody          string
 	cInReplyTo     string
 	cReferences    string
-	cAttachments   []store.DraftAttachment
+	cAttachments   []mailbox.DraftAttachment
 	cAttachPath    string
 	cErr           string
 	cSnapshot      string
@@ -91,8 +95,8 @@ type uiState struct {
 	cSaveAnnounce  bool
 	cSendAfterSave bool
 	cGen           int
-	drafts         []store.Draft
-	outbox         []store.OutboxItem
+	drafts         []mailbox.Draft
+	outbox         []mailbox.OutboxItem
 	showOutbox     bool
 	confirmRetry   int64
 
@@ -132,10 +136,7 @@ func newUIState(a *app.App) *uiState {
 	a.Mailbox.OnNotify = func(n mailbox.Notification) {
 		apply := func() {
 			s.notifyBanner = n.Title + " — " + n.Body
-			s.refresh()
-			if s.win != nil {
-				mygo.App.SetBadgeCount(s.totalUnread())
-			}
+			s.refresh() // also updates the unread badge
 		}
 		if s.win != nil {
 			s.win.Update(apply)
@@ -151,9 +152,14 @@ func newUIState(a *app.App) *uiState {
 	}
 	// Background body backfill landed: refresh snippets in place.
 	a.Mailbox.OnBodiesBackfilled = func(accountID int64) {
-		if s.win != nil {
-			s.win.Update(func() { s.refresh() })
-		}
+		s.scheduleRefresh()
+	}
+	// Background sync/op/outbox changes (new mail even with
+	// notifications off, flags/deletions from other clients,
+	// status flips) refresh the list, folders and badge without
+	// waiting for a manual action.
+	a.Mailbox.OnStateChanged = func(accountID int64) {
+		s.scheduleRefresh()
 	}
 	s.refresh()
 	return s
@@ -162,9 +168,47 @@ func newUIState(a *app.App) *uiState {
 // pageSize is the message-list page; 加载更多 grows the limit.
 const pageSize = 200
 
+// scheduleRefresh coalesces background refresh requests onto the
+// UI thread: the first request arms a short timer, bursts (partial
+// sync rounds, backfill) collapse into one reload. All uiState
+// access stays on the UI thread via win.Update.
+func (s *uiState) scheduleRefresh() {
+	if s.win == nil {
+		s.refresh()
+		return
+	}
+	s.win.Update(func() {
+		if s.refreshPending {
+			return
+		}
+		s.refreshPending = true
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			s.win.Update(func() {
+				s.refreshPending = false
+				s.refresh()
+			})
+		}()
+	})
+}
+
+// updateBadge pushes the total inbox unread to the dock/taskbar
+// badge. Called from every refresh, so startup, reading, deleting
+// and background sync all keep it current.
+func (s *uiState) updateBadge() {
+	if s.badgeFn != nil {
+		s.badgeFn(s.totalUnread())
+		return
+	}
+	if s.win != nil {
+		mygo.App.SetBadgeCount(s.totalUnread())
+	}
+}
+
 // refresh reloads accounts/folders/messages from the local store,
 // preserving the selected message when it still exists.
 func (s *uiState) refresh() {
+	defer s.updateBadge()
 	ctx := context.Background()
 	accounts, err := s.app.Mailbox.Accounts(ctx)
 	s.loaded = true
@@ -203,9 +247,9 @@ func (s *uiState) refresh() {
 			}
 		}
 	}
-	var messages []store.Message
+	var messages []mailbox.Message
 	if strings.TrimSpace(s.searchApplied) != "" {
-		query := store.SearchQuery{
+		query := mailbox.SearchQuery{
 			Text: s.searchApplied, AccountID: s.viewAccountID,
 			HasAttachments: s.filterAttach, Limit: s.pageLimit(),
 		}
@@ -236,11 +280,18 @@ func (s *uiState) refresh() {
 	}
 	// A local draft APPENDed to Drafts syncs back as a message; hide
 	// that copy so the draft appears once (as the editable local row).
-	if len(s.drafts) > 0 {
+	// Tombstoned copies (deleted locally, remote delete still owed)
+	// hide the same way instead of resurfacing as orphan drafts.
+	{
 		remote := map[[2]int64]bool{}
 		for _, d := range s.drafts {
 			if d.RemoteUID != 0 {
 				remote[[2]int64{d.AccountID, int64(d.RemoteUID)}] = true
+			}
+		}
+		if tombs, err := s.app.Mailbox.DraftTombstones(ctx, s.viewAccountID); err == nil {
+			for _, tomb := range tombs {
+				remote[[2]int64{tomb.AccountID, int64(tomb.UID)}] = true
 			}
 		}
 		filtered := messages[:0]
@@ -329,7 +380,7 @@ func (s *uiState) selectView(accountID int64) {
 	s.refresh()
 }
 
-func (s *uiState) selectFolder(f store.Folder) {
+func (s *uiState) selectFolder(f mailbox.Folder) {
 	s.listLimit = pageSize
 	s.checked = map[int64]bool{}
 	s.selectedSpec = f.Folder.Special
@@ -427,7 +478,7 @@ func hexColor(hex string) gui.Color {
 	return gui.RGBA(uint8(r), uint8(g), uint8(b), 1)
 }
 
-func folderLabel(f store.Folder, unified bool) string {
+func folderLabel(f mailbox.Folder, unified bool) string {
 	switch f.Folder.Special {
 	case mail.SpecialInbox:
 		if unified {
@@ -448,7 +499,7 @@ func folderLabel(f store.Folder, unified bool) string {
 	return f.Folder.Name
 }
 
-func folderIcon(f store.Folder) string {
+func folderIcon(f mailbox.Folder) string {
 	switch f.Folder.Special {
 	case mail.SpecialInbox:
 		return "📥"
@@ -603,6 +654,13 @@ func (s *uiState) header(c *gui.Context) {
 		}
 		if components.Button(c, notifyLabel, components.ButtonSecondary).Clicked() {
 			s.toggleNotifications()
+		}
+		quietLabel := "🌙 勿扰开"
+		if !s.app.Mailbox.NotifyPrefs.QuietHours {
+			quietLabel = "🌙 勿扰关"
+		}
+		if components.Button(c, quietLabel, components.ButtonSecondary).Clicked() {
+			s.toggleQuietHours()
 		}
 		themeLabel := "深色"
 		if s.dark {
@@ -808,7 +866,7 @@ func (s *uiState) switcherRow(c *gui.Context, id int64, glyph, color, title, sub
 	}
 }
 
-func (s *uiState) folderRow(c *gui.Context, f store.Folder, narrow bool) {
+func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 	t := c.Theme()
 	selected := false
 	if s.viewAccountID == 0 {
@@ -1020,7 +1078,7 @@ func (s *uiState) searchFilters(c *gui.Context) {
 	})
 }
 
-func (s *uiState) messageRow(c *gui.Context, m store.Message) {
+func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 	t := c.Theme()
 	selected := m.ID == s.selectedMsg
 	row := gui.Row(c).Key(fmt.Sprintf("msg-%d", m.ID)).FillWidth().Padding(10, 14).
@@ -1292,7 +1350,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 
 // attachmentCard is one attachment: metadata, download/save actions and
 // image preview once downloaded.
-func (s *uiState) attachmentCard(c *gui.Context, att store.Attachment) {
+func (s *uiState) attachmentCard(c *gui.Context, att mailbox.Attachment) {
 	t := c.Theme()
 	gui.Column(c).Key(fmt.Sprintf("att-%d", att.ID)).FillWidth().Padding(9, 12).
 		Radius(10).Gap(6).Background(t.Background).Border(1, t.Border).Children(func() {
@@ -1344,7 +1402,7 @@ func (s *uiState) downloadAttachment(id int64) {
 	})
 }
 
-func (s *uiState) saveAttachment(att store.Attachment) {
+func (s *uiState) saveAttachment(att mailbox.Attachment) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		s.note = "保存失败：" + err.Error()
@@ -1359,7 +1417,7 @@ func (s *uiState) saveAttachment(att store.Attachment) {
 }
 
 // previewBitmap decodes a downloaded image attachment once and caches it.
-func (s *uiState) previewBitmap(att store.Attachment) *gui.Bitmap {
+func (s *uiState) previewBitmap(att mailbox.Attachment) *gui.Bitmap {
 	if s.preview == nil {
 		s.preview = map[int64]*gui.Bitmap{}
 	}
@@ -1701,6 +1759,24 @@ func (s *uiState) toggleNotifications() {
 		s.note = "新邮件通知已开启"
 	} else {
 		s.note = "新邮件通知已关闭（未读角标仍更新）"
+	}
+}
+
+// toggleQuietHours flips the quiet-hours switch (default on,
+// 22 → 8; the window itself is editable in the config file) and
+// persists it.
+func (s *uiState) toggleQuietHours() {
+	enabled := !s.app.Mailbox.NotifyPrefs.QuietHours
+	s.app.Mailbox.NotifyPrefs.QuietHours = enabled
+	_ = s.app.Cfg.Update(func(snap *config.Snapshot) {
+		snap.QuietHours = &enabled
+	})
+	prefs := s.app.Mailbox.NotifyPrefs
+	if enabled {
+		s.note = fmt.Sprintf("勿扰已开启（%d:00–%d:00 只更新角标，不弹窗）",
+			prefs.QuietStart, prefs.QuietEnd)
+	} else {
+		s.note = "勿扰已关闭（夜间新邮件也会弹窗）"
 	}
 }
 

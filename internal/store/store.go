@@ -19,6 +19,24 @@ import (
 // ErrNotFound means the row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
+// ErrDecrypt means a stored credential cannot be decrypted with the
+// current key — almost always the .secret.key file was replaced,
+// lost or restored from a different data directory. It is surfaced
+// verbatim in account state instead of being swallowed into an
+// empty mask or a cryptic cipher error, because the fix (restore
+// the matching key, or re-add the account) is the user's to make.
+var ErrDecrypt = errors.New("凭据解密失败：密钥文件与数据库不匹配（.secret.key 可能被替换或丢失），请恢复备份中的 .secret.key 后重启，或删除账号重新添加")
+
+// decryptSecret decrypts one stored credential, translating any
+// failure into ErrDecrypt with the underlying cause attached.
+func (s *Store) decryptSecret(encrypted string) (string, error) {
+	plain, err := s.box.Decrypt(encrypted)
+	if err != nil {
+		return "", fmt.Errorf("%w（%v）", ErrDecrypt, err)
+	}
+	return plain, nil
+}
+
 // Store owns the database handle.
 type Store struct {
 	db  *sql.DB
@@ -34,6 +52,10 @@ type Account struct {
 	Enabled    bool
 	CreatedAt  int64
 	UpdatedAt  int64
+	// DecryptFailed reports that the stored credential does not
+	// decrypt with the current key (see ErrDecrypt); the UI shows
+	// it instead of a mask so the mismatch is never silent.
+	DecryptFailed bool
 }
 
 // Open opens (creating if needed) the SQLite file at path.
@@ -271,6 +293,32 @@ var migrations = []string{
 	ALTER TABLE folders ADD COLUMN server_total INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE folders ADD COLUMN server_unread INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE folders ADD COLUMN unsynced_older INTEGER NOT NULL DEFAULT 0`,
+	// v9: queue/race/experience batch (P8).
+	// - messages reply_to/bcc: replies prefer Reply-To over From;
+	//   Bcc (only present on own sent/draft copies) lets a draft
+	//   created by another client reopen for editing intact.
+	// - pending_ops message_id_hdr/copy_done: move retries are
+	//   idempotent (no duplicate copy after COPY succeeded).
+	// - outbox draft_updated_at: a draft edited after queueing is
+	//   not deleted when the queued copy is delivered.
+	// - drafts message_id: stable identity for the server copy.
+	// - draft_tombstones: server draft copies whose deletion is
+	//   still owed (deleted locally while offline), retried after
+	//   sync instead of resurfacing as orphan drafts.
+	`ALTER TABLE messages ADD COLUMN reply_to_name TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN reply_to_addr TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN bcc_addrs TEXT NOT NULL DEFAULT '';
+	ALTER TABLE pending_ops ADD COLUMN message_id_hdr TEXT NOT NULL DEFAULT '';
+	ALTER TABLE pending_ops ADD COLUMN copy_done INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE outbox ADD COLUMN draft_updated_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE drafts ADD COLUMN message_id TEXT NOT NULL DEFAULT '';
+	CREATE TABLE IF NOT EXISTS draft_tombstones (
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		folder_name TEXT NOT NULL,
+		uid INTEGER NOT NULL,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (account_id, folder_name, uid)
+	)`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -295,7 +343,7 @@ func (s *Store) Migrate() error {
 		if err != nil {
 			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
 		}
-		for _, stmt := range strings.Split(migrations[v], ";\n") {
+		for _, stmt := range splitSQLStatements(migrations[v]) {
 			if strings.TrimSpace(stmt) == "" {
 				continue
 			}
@@ -315,6 +363,55 @@ func (s *Store) Migrate() error {
 	return s.backfillAttachments()
 }
 
+// splitSQLStatements splits a migration into statements on
+// semicolons that are outside string literals and comments. The
+// naive strings.Split on ";\n" it replaces broke the moment a
+// migration contained a ';' inside a quoted default or a trigger
+// body, silently running half a statement.
+func splitSQLStatements(script string) []string {
+	var out []string
+	var b strings.Builder
+	runes := []rune(script)
+	for i := 0; i < len(runes); i++ {
+		c := runes[i]
+		switch {
+		case c == '\'':
+			// String literal; '' is an escaped quote inside it.
+			b.WriteRune(c)
+			for i++; i < len(runes); i++ {
+				b.WriteRune(runes[i])
+				if runes[i] == '\'' {
+					if i+1 < len(runes) && runes[i+1] == '\'' {
+						i++
+						b.WriteRune(runes[i])
+						continue
+					}
+					break
+				}
+			}
+		case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
+			// Line comment: copy through the newline.
+			for ; i < len(runes); i++ {
+				b.WriteRune(runes[i])
+				if runes[i] == '\n' {
+					break
+				}
+			}
+		case c == ';':
+			if stmt := strings.TrimSpace(b.String()); stmt != "" {
+				out = append(out, stmt)
+			}
+			b.Reset()
+		default:
+			b.WriteRune(c)
+		}
+	}
+	if stmt := strings.TrimSpace(b.String()); stmt != "" {
+		out = append(out, stmt)
+	}
+	return out
+}
+
 // Close releases the database.
 func (s *Store) Close() {
 	if s.db != nil {
@@ -324,17 +421,18 @@ func (s *Store) Close() {
 
 const accountColumns = `id, email, display_name, provider_kind,
 	imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security,
-	auth_kind, secret_encrypted, enabled, created_at, updated_at, oauth_client_id`
+	auth_kind, secret_encrypted, enabled, created_at, updated_at, oauth_client_id,
+	oauth_refresh_encrypted, oauth_client_secret_encrypted`
 
 func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Account, error) {
 	var a Account
-	var encrypted string
+	var encrypted, oauthRefresh, oauthClientSecret string
 	var enabled int
 	err := row.Scan(&a.ID, &a.Settings.Email, &a.Settings.DisplayName, &a.Settings.ProviderKind,
 		&a.Settings.IMAPHost, &a.Settings.IMAPPort, &a.Settings.IMAPSecurity,
 		&a.Settings.SMTPHost, &a.Settings.SMTPPort, &a.Settings.SMTPSecurity,
 		&a.Settings.AuthKind, &encrypted, &enabled, &a.CreatedAt, &a.UpdatedAt,
-		&a.Settings.OAuthClientID)
+		&a.Settings.OAuthClientID, &oauthRefresh, &oauthClientSecret)
 	if err != nil {
 		return Account{}, err
 	}
@@ -342,6 +440,21 @@ func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Accou
 	if box != nil && encrypted != "" {
 		if plain, err := box.Decrypt(encrypted); err == nil {
 			a.SecretMask = secretbox.Mask(plain)
+		} else {
+			a.DecryptFailed = true
+			a.SecretMask = "解密失败"
+		}
+	}
+	// OAuth credentials live in their own columns; a key mismatch
+	// must show there too, not only on password accounts.
+	if box != nil {
+		for _, stored := range []string{oauthRefresh, oauthClientSecret} {
+			if stored != "" {
+				if _, err := box.Decrypt(stored); err != nil {
+					a.DecryptFailed = true
+					a.SecretMask = "解密失败"
+				}
+			}
 		}
 	}
 	if a.Settings.AuthKind == mail.AuthOAuth2 && a.SecretMask == "" {
@@ -501,7 +614,7 @@ func (s *Store) Secret(id int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.box.Decrypt(encrypted)
+	return s.decryptSecret(encrypted)
 }
 
 // DeleteAccount removes the account and everything it owns. The FTS
@@ -588,7 +701,7 @@ func (s *Store) OAuthRefresh(id int64) (string, error) {
 	if encrypted == "" {
 		return "", fmt.Errorf("store: account %d has no oauth refresh token", id)
 	}
-	return s.box.Decrypt(encrypted)
+	return s.decryptSecret(encrypted)
 }
 
 // SetOAuthRefresh stores a rotated (or re-authorized) refresh token,
@@ -629,5 +742,5 @@ func (s *Store) OAuthClientSecret(id int64) (string, error) {
 	if encrypted == "" {
 		return "", nil
 	}
-	return s.box.Decrypt(encrypted)
+	return s.decryptSecret(encrypted)
 }

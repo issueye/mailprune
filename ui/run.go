@@ -38,6 +38,9 @@ func Run() error {
 			Content:   gui.View(state.view),
 		})
 		state.win = win
+		// Startup: refresh once the window exists so the unread
+		// badge is set from local state immediately.
+		state.refresh()
 	})
 	mygo.App.Run()
 	return nil

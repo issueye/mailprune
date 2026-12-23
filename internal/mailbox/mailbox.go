@@ -45,12 +45,24 @@ type Service struct {
 	// round lands bodies, so the UI can refresh snippets. Must not
 	// block.
 	OnBodiesBackfilled func(accountID int64)
+	// OnStateChanged fires after background work changes what the
+	// UI shows — a sync round (new mail, flags, deletions, status),
+	// an offline-op replay, an outbox pass — so the list, folders
+	// and badges refresh without waiting for a manual action or a
+	// new-mail notification. Must not block; the UI coalesces.
+	OnStateChanged func(accountID int64)
 	// WorkerBackoff is the first retry delay after a failed sync
 	// round (credential failures included); it doubles to a cap.
 	WorkerBackoff time.Duration
 
-	mu              sync.Mutex
-	opsMu           sync.Mutex // serializes pending-op replay (kick vs worker)
+	mu sync.Mutex
+	// Per-account mutexes: sync rounds for one account never run
+	// concurrently (worker vs manual vs re-auth kick), op replay
+	// serializes per account without a slow account blocking the
+	// others, and draft server-sync/delete serialize per draft.
+	syncLocks       keyedMutex
+	opsLocks        keyedMutex
+	draftLocks      keyedMutex
 	statuses        map[int64]SyncStatus
 	tokens          map[int64]tokenCacheEntry
 	tokenCalls      map[int64]*tokenCall
@@ -73,10 +85,43 @@ func New(st *store.Store, tester provider.Tester, syncer provider.Syncer, log *l
 		log = logging.Discard()
 	}
 	return &Service{store: st, tester: tester, syncer: syncer, log: log,
-		NotifyPrefs: NotifyPrefs{Enabled: true, QuietStart: 22, QuietEnd: 8},
+		// Notifications on, quiet hours on by default (22 → 8):
+		// a mail client that pops up at 3am by default is wrong.
+		NotifyPrefs: NotifyPrefs{Enabled: true, QuietHours: true, QuietStart: 22, QuietEnd: 8},
 		statuses:    map[int64]SyncStatus{}, tokens: map[int64]tokenCacheEntry{},
 		tokenCalls: map[int64]*tokenCall{}, workers: map[int64]*workerState{},
 		backfillRunning: map[int64]bool{}}
+}
+
+// keyedMutex is a set of mutexes by id (account or draft), created
+// on demand. Entries are never removed: ids are few and bounded by
+// accounts/drafts the user has had.
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[int64]*sync.Mutex
+}
+
+// lock acquires the mutex for id and returns its unlock func.
+func (k *keyedMutex) lock(id int64) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = map[int64]*sync.Mutex{}
+	}
+	m, ok := k.locks[id]
+	if !ok {
+		m = &sync.Mutex{}
+		k.locks[id] = m
+	}
+	k.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+// notifyStateChanged fires OnStateChanged if wired.
+func (s *Service) notifyStateChanged(accountID int64) {
+	if s.OnStateChanged != nil {
+		s.OnStateChanged(accountID)
+	}
 }
 
 // Presets returns the service presets for the add-account form.
@@ -352,11 +397,18 @@ func (s *Service) UpdateAccount(ctx context.Context, id int64, input AccountInpu
 	}
 	if !enabled {
 		s.stopWorker(id)
+	}
+	// Serialize the status/worker flip with any in-flight sync so
+	// a finishing round cannot overwrite the disabled state (or
+	// vice versa).
+	unlock := s.syncLocks.lock(id)
+	if !enabled {
 		s.setStatus(id, SyncStatus{State: SyncNever})
 	} else {
 		s.ensureWorker(id)
 		s.kickWorker(id)
 	}
+	unlock()
 	return account, nil
 }
 
@@ -365,6 +417,11 @@ func (s *Service) UpdateAccount(ctx context.Context, id int64, input AccountInpu
 // files another account or draft still references are kept.
 func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
 	s.stopWorker(id)
+	// Wait out any in-flight sync round (its context is cancelled
+	// above when it was the worker's) so it cannot write into the
+	// account being deleted or resurrect its status afterwards.
+	unlock := s.syncLocks.lock(id)
+	defer unlock()
 	candidates, _ := s.store.AccountAttachmentPaths(id)
 	if err := s.store.DeleteAccount(id); err != nil {
 		return err

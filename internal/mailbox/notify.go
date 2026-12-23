@@ -41,8 +41,12 @@ func inQuietHours(hour, start, end int) bool {
 }
 
 // newMailNotification decides whether one sync outcome warrants an
-// alert: only inbox mail, only when the folder was already known
-// (first full sync of a folder never notifies), only unseen mail.
+// alert: only inbox mail, only unseen, and only when the folder had
+// already completed a sync before this round. "Already synced" is
+// judged by the folder's sync history, not by MaxUID: an inbox that
+// was synced empty and then receives its first message notifies,
+// while a first-ever sync (history) and a UIDValidity rebuild
+// (every UID is "new" again) never storm.
 func newMailNotification(account store.Account, cursors map[string]mail.FolderCursor,
 	result mail.SyncResult, prefs NotifyPrefs, now time.Time) (Notification, bool) {
 	if !prefs.Enabled {
@@ -54,13 +58,21 @@ func newMailNotification(account store.Account, cursors map[string]mail.FolderCu
 			continue
 		}
 		cursor, known := cursors[fs.Folder.Name]
-		if !known || cursor.MaxUID == 0 {
+		if !known || !cursor.Synced {
 			continue // first sync of this folder: history, not news
 		}
+		if cursor.UIDValidity != 0 && fs.UIDValidity != 0 &&
+			cursor.UIDValidity != fs.UIDValidity {
+			continue // folder rebuilt: a re-sync, not new mail
+		}
 		for _, m := range fs.New {
-			if !m.Seen {
-				fresh = append(fresh, m)
+			if m.Seen {
+				continue
 			}
+			if cursor.MaxUID > 0 && m.UID <= cursor.MaxUID {
+				continue // not an arrival past the known frontier
+			}
+			fresh = append(fresh, m)
 		}
 	}
 	if len(fresh) == 0 {

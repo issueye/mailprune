@@ -197,6 +197,11 @@ func TestNewMailNotificationRules(t *testing.T) {
 		inboxSync([]mail.FlagState{{UID: 1}, {UID: 2}, {UID: 3, Seen: true}, {UID: 4}}, msg(4, false)),
 	}}
 	svc := New(st, &fakeTester{}, syncer, logging.Discard())
+	if !svc.NotifyPrefs.QuietHours || svc.NotifyPrefs.QuietStart != 22 ||
+		svc.NotifyPrefs.QuietEnd != 8 {
+		t.Fatalf("quiet hours default = %+v, want on 22→8", svc.NotifyPrefs)
+	}
+	svc.NotifyPrefs.QuietHours = false // loud path under test
 	var notes []Notification
 	svc.OnNotify = func(n Notification) { notes = append(notes, n) }
 	ctx := context.Background()

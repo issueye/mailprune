@@ -64,14 +64,27 @@ const (
 	envelopeBatchSize     = 100
 )
 
+// Memory bounds for on-demand fetches. A whole message is only
+// pulled into memory up to MaxWholeMessageBytes; larger mail takes
+// the part-wise path (text parts only, each up to MaxTextPartBytes,
+// attachment bytes never downloaded for a body). Attachments stream
+// to disk decoded, capped at MaxAttachmentBytes with an explicit
+// error past it — no fetch can OOM the process on hostile mail.
+const (
+	MaxWholeMessageBytes = 32 << 20
+	MaxTextPartBytes     = 8 << 20
+	MaxAttachmentBytes   = 128 << 20
+)
+
 // Fetcher is the on-demand side: one message's body, or one attachment
-// part's decoded bytes. Separate from Syncer so envelope sync stays
-// cheap and bodies arrive progressively.
+// part streamed decoded into a writer (the caller lands it on disk
+// and hashes as it goes). Separate from Syncer so envelope sync
+// stays cheap and bodies arrive progressively.
 type Fetcher interface {
 	FetchBody(ctx context.Context, settings mail.Settings, secret string,
 		folder string, uid uint32) (mail.BodyContent, []mail.Attachment, error)
 	FetchAttachment(ctx context.Context, settings mail.Settings, secret string,
-		folder string, uid uint32, partID, encoding string) ([]byte, error)
+		folder string, uid uint32, partID, encoding string, w io.Writer) (int64, error)
 }
 
 // BodyRequest identifies one body to fetch in a batch.
@@ -366,6 +379,10 @@ func messageFromBuffer(buf *imapclient.FetchMessageBuffer, flags mail.FlagState)
 			m.FromName = env.From[0].Name
 			m.FromAddr = env.From[0].Addr()
 		}
+		if len(env.ReplyTo) > 0 {
+			m.ReplyToName = env.ReplyTo[0].Name
+			m.ReplyToAddr = env.ReplyTo[0].Addr()
+		}
 		joinAddrs := func(addrs []imap.Address) string {
 			var out []string
 			for _, addr := range addrs {
@@ -377,6 +394,7 @@ func messageFromBuffer(buf *imapclient.FetchMessageBuffer, flags mail.FlagState)
 		}
 		m.ToAddrs = joinAddrs(env.To)
 		m.CcAddrs = joinAddrs(env.Cc)
+		m.BccAddrs = joinAddrs(env.Bcc)
 	}
 	if m.DateUnixMilli == 0 && !buf.InternalDate.IsZero() {
 		m.DateUnixMilli = buf.InternalDate.UnixMilli()
@@ -490,19 +508,11 @@ func defaultPartFilename(mediaType string) string {
 	return "attachment." + subtype
 }
 
-// fetchOne dials, selects the folder read-only and fetches one UID.
-func (g *Generic) fetchOne(ctx context.Context, settings mail.Settings, secret string,
-	folder string, uid uint32, opts *imap.FetchOptions) (*imapclient.FetchMessageBuffer, error) {
-	client, s, err := g.dialIMAP(ctx, settings, secret, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer s.close()
-	defer func() { _ = client.Close() }()
-	defer func() { _ = client.Logout().Wait() }()
-	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		return nil, annotateSelectError(folder, err)
-	}
+// fetchBuffer fetches one UID with opts on an already-selected
+// folder and collects it. Callers bound what they ask for (whole
+// message only under the size cap; single parts otherwise), so
+// Collect's in-memory accumulation stays bounded.
+func fetchBuffer(client *imapclient.Client, uid uint32, opts *imap.FetchOptions) (*imapclient.FetchMessageBuffer, error) {
 	uidSet := imap.UIDSet{}
 	uidSet.AddNum(imap.UID(uid))
 	buffers, err := client.Fetch(uidSet, opts).Collect()
@@ -515,18 +525,234 @@ func (g *Generic) fetchOne(ctx context.Context, settings mail.Settings, secret s
 	return buffers[0], nil
 }
 
-// FetchBody implements Fetcher: BODY.PEEK[] parsed to text, links and
-// attachment metadata. Peek keeps the seen flag untouched.
+// FetchBody implements Fetcher. Ordinary mail is fetched whole
+// (BODY.PEEK[], peek keeps the seen flag untouched) and parsed;
+// mail past MaxWholeMessageBytes is never pulled whole — only its
+// header fields and text parts are fetched, so a huge attachment
+// cannot balloon memory just to read the body.
 func (g *Generic) FetchBody(ctx context.Context, settings mail.Settings, secret string,
 	folder string, uid uint32) (mail.BodyContent, []mail.Attachment, error) {
-	buf, err := g.fetchOne(ctx, settings, secret, folder, uid, &imap.FetchOptions{
+	client, s, err := g.dialIMAP(ctx, settings, secret, nil)
+	if err != nil {
+		return mail.BodyContent{}, nil, err
+	}
+	defer s.close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = client.Logout().Wait() }()
+	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		return mail.BodyContent{}, nil, annotateSelectError(folder, err)
+	}
+	return fetchBodyOnClient(client, uid)
+}
+
+// fetchBodyOnClient is FetchBody on a connection whose folder is
+// already selected (shared by the batch path).
+func fetchBodyOnClient(client *imapclient.Client, uid uint32) (mail.BodyContent, []mail.Attachment, error) {
+	meta, err := fetchBuffer(client, uid, &imap.FetchOptions{
+		UID: true, Envelope: true, RFC822Size: true,
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+	})
+	if err != nil {
+		return mail.BodyContent{}, nil, err
+	}
+	if meta.RFC822Size > MaxWholeMessageBytes && meta.BodyStructure != nil {
+		return fetchBodyParts(client, uid, meta)
+	}
+	buf, err := fetchBuffer(client, uid, &imap.FetchOptions{
 		UID:         true,
 		BodySection: []*imap.FetchItemBodySection{{Peek: true}},
 	})
 	if err != nil {
 		return mail.BodyContent{}, nil, err
 	}
-	return bodyFromBuffer(buf)
+	body, attachments, err := bodyFromBuffer(buf)
+	if err != nil {
+		return body, attachments, err
+	}
+	// Envelope fills any header the parse missed.
+	if env := meta.Envelope; env != nil {
+		if body.ReplyToAddr == "" && len(env.ReplyTo) > 0 {
+			body.ReplyToName = env.ReplyTo[0].Name
+			body.ReplyToAddr = env.ReplyTo[0].Addr()
+		}
+		if body.BccAddrs == "" && len(env.Bcc) > 0 {
+			body.BccAddrs = joinEnvelopeAddrs(env.Bcc)
+		}
+		if body.ToAddrs == "" && len(env.To) > 0 {
+			body.ToAddrs = joinEnvelopeAddrs(env.To)
+		}
+		if body.CcAddrs == "" && len(env.Cc) > 0 {
+			body.CcAddrs = joinEnvelopeAddrs(env.Cc)
+		}
+	}
+	return body, attachments, nil
+}
+
+func joinEnvelopeAddrs(addrs []imap.Address) string {
+	var out []string
+	for _, addr := range addrs {
+		if a := addr.Addr(); a != "" {
+			out = append(out, a)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// fetchBodyParts reads an oversized message part-wise: attachment
+// metadata from BODYSTRUCTURE, address/threading headers from
+// HEADER.FIELDS, and each non-attachment text part on its own
+// (transfer- and charset-decoded). A text part past the cap is
+// replaced by an explicit truncation note instead of being pulled
+// into memory; attachment bytes are never fetched here.
+func fetchBodyParts(client *imapclient.Client, uid uint32,
+	meta *imapclient.FetchMessageBuffer) (mail.BodyContent, []mail.Attachment, error) {
+	attachments := attachmentsFromStructure(meta.BodyStructure)
+	if attachments == nil {
+		attachments = []mail.Attachment{}
+	}
+	body := mail.BodyContent{}
+	if env := meta.Envelope; env != nil {
+		body.ToAddrs = joinEnvelopeAddrs(env.To)
+		body.CcAddrs = joinEnvelopeAddrs(env.Cc)
+		body.BccAddrs = joinEnvelopeAddrs(env.Bcc)
+		if len(env.ReplyTo) > 0 {
+			body.ReplyToName = env.ReplyTo[0].Name
+			body.ReplyToAddr = env.ReplyTo[0].Addr()
+		}
+	}
+	// References is not in the envelope; fetch just the headers.
+	if head, err := fetchBuffer(client, uid, &imap.FetchOptions{
+		UID: true,
+		BodySection: []*imap.FetchItemBodySection{{
+			Peek: true, Specifier: imap.PartSpecifierHeader,
+			HeaderFields: []string{"References", "Reply-To", "To", "Cc", "Bcc"},
+		}},
+	}); err == nil {
+		var raw []byte
+		for _, section := range head.BodySection {
+			raw = append(raw, section.Bytes...)
+		}
+		parsed := mail.Message{}
+		parseHeaderFields(&parsed, raw)
+		body.References = parsed.References
+		if body.ReplyToAddr == "" {
+			body.ReplyToName, body.ReplyToAddr = parsed.ReplyToName, parsed.ReplyToAddr
+		}
+		if body.ToAddrs == "" {
+			body.ToAddrs = parsed.ToAddrs
+		}
+		if body.CcAddrs == "" {
+			body.CcAddrs = parsed.CcAddrs
+		}
+		if body.BccAddrs == "" {
+			body.BccAddrs = parsed.BccAddrs
+		}
+	}
+
+	type textPart struct {
+		path      []int
+		mediaType string
+		encoding  string
+		charset   string
+		size      uint32
+	}
+	var parts []textPart
+	meta.BodyStructure.Walk(func(path []int, part imap.BodyStructure) bool {
+		single, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
+			return true
+		}
+		media := single.MediaType()
+		disp := single.Disposition()
+		disposition := ""
+		if disp != nil {
+			disposition = strings.ToLower(disp.Value)
+		}
+		filename := decodeFilename(single.Filename())
+		contentID := strings.Trim(single.ID, "<>")
+		if isAttachmentPart(media, disposition, filename, contentID) {
+			return true
+		}
+		partPath := path
+		if len(partPath) == 0 {
+			partPath = []int{1}
+		}
+		parts = append(parts, textPart{
+			path: append([]int(nil), partPath...), mediaType: media,
+			encoding: strings.ToLower(single.Encoding),
+			charset:  single.Params["charset"], size: single.Size,
+		})
+		return true
+	})
+
+	var textParts, htmlParts []string
+	for _, part := range parts {
+		if int64(part.size) > MaxTextPartBytes {
+			note := fmt.Sprintf("（正文部分过大，%d MB，超过 %d MB 拉取上限，已省略）",
+				part.size>>20, MaxTextPartBytes>>20)
+			if strings.HasPrefix(part.mediaType, "text/html") {
+				htmlParts = append(htmlParts, note)
+			} else {
+				textParts = append(textParts, note)
+			}
+			continue
+		}
+		buf, err := fetchBuffer(client, uid, &imap.FetchOptions{
+			UID: true,
+			BodySection: []*imap.FetchItemBodySection{
+				{Peek: true, Part: part.path}},
+		})
+		if err != nil {
+			return mail.BodyContent{}, nil, err
+		}
+		var raw []byte
+		for _, section := range buf.BodySection {
+			raw = append(raw, section.Bytes...)
+		}
+		decoded, err := decodePart(raw, part.encoding)
+		if err != nil {
+			return mail.BodyContent{}, nil, err
+		}
+		if len(decoded) > MaxTextPartBytes {
+			decoded = decoded[:MaxTextPartBytes]
+		}
+		text := decodeCharset(part.charset, decoded)
+		if strings.HasPrefix(part.mediaType, "text/html") {
+			htmlParts = append(htmlParts, text)
+		} else {
+			textParts = append(textParts, text)
+		}
+	}
+	if len(textParts) > 0 {
+		body.Text = strings.TrimSpace(strings.Join(textParts, "\n"))
+	} else if len(htmlParts) > 0 {
+		joined := strings.Join(htmlParts, "\n")
+		body.RemoteImages = remoteImageRe.MatchString(joined)
+		body.Text = htmlToText(joined)
+		body.Links = extractLinks(joined)
+	}
+	if len(body.Links) == 0 && body.Text != "" {
+		body.Links = extractTextLinks(body.Text)
+	}
+	return body, attachments, nil
+}
+
+// decodeCharset converts one text part to UTF-8; unknown or empty
+// labels keep the raw bytes (better than dropping the part).
+func decodeCharset(label string, raw []byte) string {
+	if label == "" || strings.EqualFold(label, "utf-8") ||
+		strings.EqualFold(label, "us-ascii") {
+		return string(raw)
+	}
+	reader, err := charsetReader(label, bytes.NewReader(raw))
+	if err != nil {
+		return string(raw)
+	}
+	decoded, err := io.ReadAll(io.LimitReader(reader, MaxTextPartBytes))
+	if err != nil {
+		return string(raw)
+	}
+	return string(decoded)
 }
 
 func bodyFromBuffer(buf *imapclient.FetchMessageBuffer) (mail.BodyContent, []mail.Attachment, error) {
@@ -542,7 +768,9 @@ func bodyFromBuffer(buf *imapclient.FetchMessageBuffer) (mail.BodyContent, []mai
 		m.Attachments = []mail.Attachment{}
 	}
 	return mail.BodyContent{Text: m.BodyText, RemoteImages: m.RemoteImages,
-			Links: m.Links, References: m.References, CcAddrs: m.CcAddrs},
+			Links: m.Links, References: m.References, ToAddrs: m.ToAddrs,
+			CcAddrs: m.CcAddrs, BccAddrs: m.BccAddrs,
+			ReplyToName: m.ReplyToName, ReplyToAddr: m.ReplyToAddr},
 		m.Attachments, nil
 }
 
@@ -584,70 +812,173 @@ func (g *Generic) FetchBodies(ctx context.Context, settings mail.Settings, secre
 			}
 			selected = req.Folder
 		}
-		uidSet := imap.UIDSet{}
-		uidSet.AddNum(imap.UID(req.UID))
-		buffers, err := client.Fetch(uidSet, &imap.FetchOptions{
-			UID:         true,
-			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
-		}).Collect()
-		if err != nil {
+		body, attachments, err := fetchBodyOnClient(client, req.UID)
+		if err != nil && IsConnectionError(err) {
 			// Connection-level failure: nothing after this is
 			// trustworthy either.
 			return results, fmt.Errorf("IMAP 拉取邮件正文失败: %w", err)
 		}
-		if len(buffers) == 0 {
-			results[i].Err = fmt.Errorf("邮件在服务器上不存在（可能已被删除）")
-			continue
-		}
-		body, attachments, err := bodyFromBuffer(buffers[0])
 		results[i].Body, results[i].Attachments, results[i].Err = body, attachments, err
 	}
 	return results, nil
 }
 
-// FetchAttachment implements Fetcher: BODY.PEEK[part] decoded per the
-// part's transfer encoding.
+// FetchAttachment implements Fetcher: BODY.PEEK[part] streamed
+// through the transfer decoder into w, capped at
+// MaxAttachmentBytes. The part is never held whole in memory; past
+// the cap the fetch fails explicitly instead of filling the disk
+// or OOMing. Returns bytes written (partial on error — the caller
+// discards its temp file).
 func (g *Generic) FetchAttachment(ctx context.Context, settings mail.Settings, secret string,
-	folder string, uid uint32, partID, encoding string) ([]byte, error) {
+	folder string, uid uint32, partID, encoding string, w io.Writer) (int64, error) {
 	var part []int
 	for _, seg := range strings.Split(partID, ".") {
 		n, err := strconv.Atoi(seg)
 		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("附件 part 无效: %q", partID)
+			return 0, fmt.Errorf("附件 part 无效: %q", partID)
 		}
 		part = append(part, n)
 	}
-	buf, err := g.fetchOne(ctx, settings, secret, folder, uid, &imap.FetchOptions{
+	client, s, err := g.dialIMAP(ctx, settings, secret, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer s.close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = client.Logout().Wait() }()
+	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		return 0, annotateSelectError(folder, err)
+	}
+	uidSet := imap.UIDSet{}
+	uidSet.AddNum(imap.UID(uid))
+	cmd := client.Fetch(uidSet, &imap.FetchOptions{
 		UID:         true,
 		BodySection: []*imap.FetchItemBodySection{{Peek: true, Part: part}},
 	})
+	msg := cmd.Next()
+	if msg == nil {
+		if err := cmd.Close(); err != nil {
+			return 0, fmt.Errorf("IMAP 拉取附件失败: %w", err)
+		}
+		return 0, fmt.Errorf("邮件在服务器上不存在（可能已被删除）")
+	}
+	var written int64
+	var streamErr error
+	found := false
+	for {
+		item := msg.Next()
+		if item == nil {
+			break
+		}
+		section, ok := item.(imapclient.FetchItemDataBodySection)
+		if !ok || section.Literal == nil {
+			continue
+		}
+		found = true
+		written, streamErr = decodePartTo(w, section.Literal, encoding)
+	}
+	if err := cmd.Close(); err != nil && streamErr == nil {
+		streamErr = fmt.Errorf("IMAP 拉取附件失败: %w", err)
+	}
+	if streamErr != nil {
+		return written, streamErr
+	}
+	if !found {
+		return 0, fmt.Errorf("附件在服务器上不存在")
+	}
+	return written, nil
+}
+
+// decodePartTo streams one transfer-encoded part decoded into w,
+// enforcing MaxAttachmentBytes on the decoded size.
+func decodePartTo(w io.Writer, raw io.Reader, encoding string) (int64, error) {
+	var decoded io.Reader
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		// IMAP literals carry CRLF-wrapped base64; the decoder
+		// wants the alphabet only, so strip whitespace streaming.
+		decoded = base64.NewDecoder(base64.StdEncoding,
+			&whitespaceStripper{r: raw})
+	case "quoted-printable":
+		decoded = quotedprintable.NewReader(raw)
+	default: // 7bit / 8bit / binary / unknown: as-is
+		decoded = raw
+	}
+	written, err := io.Copy(w, io.LimitReader(decoded, MaxAttachmentBytes+1))
 	if err != nil {
-		return nil, err
+		return written, fmt.Errorf("附件解码失败: %w", err)
 	}
-	var raw []byte
-	for _, section := range buf.BodySection {
-		raw = append(raw, section.Bytes...)
+	if written > MaxAttachmentBytes {
+		return written, fmt.Errorf("附件超过 %d MB 上限，已停止下载", MaxAttachmentBytes>>20)
 	}
-	return decodePart(raw, encoding)
+	return written, nil
+}
+
+// whitespaceStripper removes ASCII whitespace from a stream (base64
+// line wrapping) without buffering it.
+type whitespaceStripper struct {
+	r   io.Reader
+	buf [4096]byte
+	out []byte
+	err error
+}
+
+func (s *whitespaceStripper) Read(p []byte) (int, error) {
+	for len(s.out) == 0 {
+		if s.err != nil {
+			return 0, s.err
+		}
+		n, err := s.r.Read(s.buf[:])
+		for _, b := range s.buf[:n] {
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+				s.out = append(s.out, b)
+			}
+		}
+		s.err = err
+		if n == 0 && err == nil {
+			continue
+		}
+	}
+	n := copy(p, s.out)
+	s.out = s.out[n:]
+	return n, nil
 }
 
 func decodePart(raw []byte, encoding string) ([]byte, error) {
-	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case "base64":
-		cleaned := strings.Join(strings.Fields(string(raw)), "")
-		decoded, err := base64.StdEncoding.DecodeString(cleaned)
+	var buf bytes.Buffer
+	if _, err := decodePartTo(&buf, bytes.NewReader(raw), encoding); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// parseHeaderFields fills threading/address headers from a raw
+// header block (or whole message): References, To/Cc/Bcc and the
+// first Reply-To address. Address lists keep bare addresses only.
+func parseHeaderFields(m *mail.Message, raw []byte) {
+	reader, err := gomail.CreateReader(bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	m.References = strings.Join(strings.Fields(reader.Header.Get("References")), " ")
+	list := func(key string) string {
+		addrs, err := reader.Header.AddressList(key)
 		if err != nil {
-			return nil, fmt.Errorf("附件 base64 解码失败: %w", err)
+			return ""
 		}
-		return decoded, nil
-	case "quoted-printable":
-		decoded, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(raw)))
-		if err != nil {
-			return nil, fmt.Errorf("附件 quoted-printable 解码失败: %w", err)
+		var out []string
+		for _, addr := range addrs {
+			out = append(out, addr.Address)
 		}
-		return decoded, nil
-	default: // 7bit / 8bit / binary / unknown: as-is
-		return raw, nil
+		return strings.Join(out, ", ")
+	}
+	m.ToAddrs = list("To")
+	m.CcAddrs = list("Cc")
+	m.BccAddrs = list("Bcc")
+	if replyTo, err := reader.Header.AddressList("Reply-To"); err == nil &&
+		len(replyTo) > 0 {
+		m.ReplyToName = replyTo[0].Name
+		m.ReplyToAddr = replyTo[0].Address
 	}
 }
 
@@ -659,17 +990,7 @@ func decodePart(raw []byte, encoding string) ([]byte, error) {
 // downloads fetch the part the card names. (Counting flattened leaves
 // instead misnumbered every part after a nested multipart.)
 func parseBody(m *mail.Message, raw []byte) {
-	reader, err := gomail.CreateReader(bytes.NewReader(raw))
-	if err == nil {
-		m.References = strings.Join(strings.Fields(reader.Header.Get("References")), " ")
-		if cc, err := reader.Header.AddressList("Cc"); err == nil {
-			var addrs []string
-			for _, addr := range cc {
-				addrs = append(addrs, addr.Address)
-			}
-			m.CcAddrs = strings.Join(addrs, ", ")
-		}
-	}
+	parseHeaderFields(m, raw)
 	entity, err := message.Read(bytes.NewReader(raw))
 	if err != nil && entity == nil {
 		// Malformed MIME: keep whatever follows the header block.

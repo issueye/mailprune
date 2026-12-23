@@ -36,6 +36,38 @@ func NewGeneric() *Generic { return &Generic{Timeout: 30 * time.Second} }
 // refresh, maybe re-authorize) from a network failure.
 var ErrAuthFailed = errors.New("provider: authentication failed")
 
+// ErrConnection marks a connectivity failure — offline, DNS,
+// refused, TLS handshake, timeout, dropped connection — as opposed
+// to a server refusal. Queue layers use it to back off without
+// counting the failure against retry caps: being offline for hours
+// must not park queued work as conflicts/failures.
+var ErrConnection = errors.New("provider: connection failed")
+
+// IsConnectionError reports whether err is a connectivity failure.
+func IsConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrConnection) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	text := err.Error()
+	for _, marker := range []string{
+		"连接失败", "connection refused", "connection reset",
+		"broken pipe", "i/o timeout", "no such host",
+		"network is unreachable", "EOF", "tls:", "handshake",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsAuthError reports whether err is an authentication rejection.
 func IsAuthError(err error) bool {
 	if err == nil {
@@ -167,7 +199,7 @@ func (g *Generic) dialIMAP(ctx context.Context, settings mail.Settings, secret s
 func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, secret string, unilateral *imapclient.UnilateralDataHandler, bounded bool) (*imapclient.Client, *session, error) {
 	s, err := g.dialBounded(ctx, settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity, bounded)
 	if err != nil {
-		return nil, nil, fmt.Errorf("IMAP 连接失败: %w", err)
+		return nil, nil, fmt.Errorf("IMAP 连接失败（%w）: %v", ErrConnection, err)
 	}
 	// Servers that demand an ID handshake get the response-filtering
 	// conn (see id.go); implicit TLS only, because a STARTTLS upgrade
@@ -189,7 +221,7 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 		client, err = imapclient.NewStartTLS(s.conn, opts)
 		if err != nil {
 			s.close()
-			return nil, nil, fmt.Errorf("IMAP STARTTLS 失败: %w", err)
+			return nil, nil, fmt.Errorf("IMAP STARTTLS 失败（%w）: %v", ErrConnection, err)
 		}
 		// The conn was upgraded in place; keep deadline enforcement.
 		if deadline, ok := s.ctx.Deadline(); ok {

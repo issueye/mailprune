@@ -129,6 +129,10 @@ type IMAP struct {
 	noIdle    bool
 	noUIDPlus bool
 	failCopy  bool
+	// failExpunge makes UID EXPUNGE fail with NO (messages stay,
+	// marked \Deleted): the COPY-succeeded-then-expunge-failed
+	// move retry path.
+	failExpunge bool
 	// requireID makes SELECT fail with "Unsafe Login" until the
 	// session sends an ID command (NetEase-style).
 	requireID bool
@@ -286,6 +290,9 @@ func (f *IMAP) SetNoUIDPlus(v bool) {
 	f.noUIDPlus = v
 	f.mu.Unlock()
 }
+
+// SetFailExpunge toggles UID EXPUNGE failure injection.
+func (f *IMAP) SetFailExpunge(v bool) { f.mu.Lock(); f.failExpunge = v; f.mu.Unlock() }
 
 // SetFailCopy toggles COPY failure injection.
 func (f *IMAP) SetFailCopy(v bool) { f.mu.Lock(); f.failCopy = v; f.mu.Unlock() }
@@ -495,6 +502,14 @@ func (f *IMAP) serve(conn net.Conn) {
 			sub := strings.SplitN(rest, " ", 2)
 			switch strings.ToUpper(sub[0]) {
 			case "SEARCH":
+				// HEADER <field> <value> filters on the raw header
+				// containing the value (Message-Id lookups for
+				// idempotent moves); anything else matches all.
+				headerValue := ""
+				if fields := strings.Fields(sub[1]); len(fields) >= 3 &&
+					strings.EqualFold(fields[0], "HEADER") {
+					headerValue = strings.Trim(strings.Join(fields[2:], " "), `"`)
+				}
 				f.mu.Lock()
 				var uids []string
 				var searchMsgs []Msg
@@ -502,6 +517,10 @@ func (f *IMAP) serve(conn net.Conn) {
 					searchMsgs = fld.msgs
 				}
 				for _, m := range searchMsgs {
+					if headerValue != "" &&
+						!strings.Contains(m.Raw, headerValue) {
+						continue
+					}
 					uids = append(uids, strconv.Itoa(int(m.UID)))
 				}
 				f.mu.Unlock()
@@ -515,6 +534,10 @@ func (f *IMAP) serve(conn net.Conn) {
 			case "EXPUNGE":
 				if f.switchValue(func(f *IMAP) bool { return f.noUIDPlus }) {
 					send("%s BAD UID EXPUNGE requires UIDPLUS", tag)
+					continue
+				}
+				if f.switchValue(func(f *IMAP) bool { return f.failExpunge }) {
+					send("%s NO expunge failed (injected)", tag)
 					continue
 				}
 				want := parseUIDSet(strings.TrimSpace(sub[1]))
@@ -927,6 +950,20 @@ func sectionPayload(raw, section string) string {
 	inner := strings.TrimSuffix(section[open+1:], "]")
 	if inner == "" {
 		return raw
+	}
+	if strings.HasPrefix(inner, "HEADER") {
+		// HEADER or HEADER.FIELDS (...): the header block; field
+		// filtering is not emulated (clients parse what they get).
+		if head, _, ok := strings.Cut(raw, "\r\n\r\n"); ok {
+			return head + "\r\n\r\n"
+		}
+		return raw
+	}
+	if inner == "TEXT" {
+		if _, body, ok := strings.Cut(raw, "\r\n\r\n"); ok {
+			return body
+		}
+		return ""
 	}
 	var path []int
 	for _, seg := range strings.Split(inner, ".") {

@@ -3,6 +3,8 @@
 // mapped onto these types inside internal/provider and never leak past it.
 package mail
 
+import "strings"
+
 // Security is how a connection is encrypted. Plaintext is not an option.
 type Security string
 
@@ -103,10 +105,15 @@ type BodyContent struct {
 	Text         string
 	RemoteImages bool
 	Links        []Link
-	// References and CcAddrs ride along from the raw headers, which the
-	// envelope sync cannot see (References) or may have missed.
-	References string
-	CcAddrs    string
+	// References and the address headers ride along from the raw
+	// headers, which the envelope sync cannot see (References, Bcc)
+	// or may have missed.
+	References  string
+	ToAddrs     string
+	CcAddrs     string
+	BccAddrs    string
+	ReplyToName string
+	ReplyToAddr string
 }
 
 // Message is one synced message: envelope, flags and attachment
@@ -119,8 +126,13 @@ type Message struct {
 	Subject   string
 	FromName  string
 	FromAddr  string
-	ToAddrs   string
-	CcAddrs   string
+	// ReplyToName/ReplyToAddr are the Reply-To header's first
+	// address; replies go there in preference to From.
+	ReplyToName string
+	ReplyToAddr string
+	ToAddrs     string
+	CcAddrs     string
+	BccAddrs    string
 	// References is the space-separated Message-ID chain from the
 	// References header, angle brackets kept, for reply threading.
 	References     string
@@ -156,6 +168,11 @@ type FolderCursor struct {
 	MinUID uint32
 	// Stored is how many messages are stored for the folder.
 	Stored int
+	// Synced reports whether the folder has ever completed a sync.
+	// It distinguishes "synced and empty" (the first arrival is
+	// news) from "never synced" (everything is history), which
+	// MaxUID alone cannot.
+	Synced bool
 }
 
 // FolderSync is one folder's sync outcome: the full present-UID flag
@@ -206,12 +223,21 @@ type Address struct {
 	Addr string
 }
 
-// String renders "Name <addr>" or the bare address.
+// String renders "Name <addr>" or the bare address. A display name
+// containing specials (a comma above all: "Doe, John") is quoted with
+// backslash escapes, so the result always parses back as one address
+// in a comma-separated list instead of splitting at the comma.
 func (a Address) String() string {
 	if a.Name == "" {
 		return a.Addr
 	}
-	return a.Name + " <" + a.Addr + ">"
+	name := a.Name
+	if strings.ContainsAny(name, `",;<>@[\]()`) ||
+		strings.TrimSpace(name) != name {
+		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name)
+		name = `"` + escaped + `"`
+	}
+	return name + " <" + a.Addr + ">"
 }
 
 // OutgoingAttachment is one file riding on an outgoing message; Data is
@@ -274,6 +300,19 @@ type RemoteOp struct {
 	UIDValidity   uint32
 	TargetFolder  string
 	TargetSpecial SpecialUse
+	// MessageID identifies the message across folders, so a move
+	// retry can tell "already copied/moved" from "not there yet"
+	// and never create a duplicate copy.
+	MessageID string
+	// Attempts is how many counted replays already failed; a
+	// vanished source on a retry is ambiguous (the previous
+	// attempt may have completed it), on a first attempt it is a
+	// plain conflict.
+	Attempts int
+	// CopyDone records that a previous move attempt confirmed the
+	// COPY into the target but failed before removing the source;
+	// the retry must not copy a second time.
+	CopyDone bool
 }
 
 // OpStatus is one replay outcome. Conflict is terminal until a human
@@ -284,10 +323,24 @@ const (
 	OpApplied  OpStatus = "applied"
 	OpConflict OpStatus = "conflict"
 	OpFailed   OpStatus = "failed"
+	// OpDeferred means the op was not attempted at all because an
+	// earlier op in the same account queue failed: replay is
+	// strict FIFO and later ops never overtake a failed earlier
+	// one. Deferred ops keep their attempt count and backoff.
+	OpDeferred OpStatus = "deferred"
 )
 
 // OpOutcome is the per-operation replay result, in request order.
 type OpOutcome struct {
 	Status OpStatus
 	Err    string
+	// Connection marks a connectivity failure (offline, DNS,
+	// timeout, dropped connection) rather than a server refusal:
+	// it does not count against the attempt cap, so a long
+	// offline stretch never parks the queue as conflicts.
+	Connection bool
+	// Copied marks a move whose COPY into the target was
+	// confirmed before a later step failed; persisted so the
+	// retry finishes the move instead of duplicating the copy.
+	Copied bool
 }

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -170,8 +171,9 @@ func (fakeFetcherSyncer) FetchBody(ctx context.Context, s mail.Settings,
 }
 
 func (fakeFetcherSyncer) FetchAttachment(ctx context.Context, s mail.Settings,
-	secret, folder string, uid uint32, partID, encoding string) ([]byte, error) {
-	return []byte("PDF-BYTES"), nil
+	secret, folder string, uid uint32, partID, encoding string, w io.Writer) (int64, error) {
+	n, err := w.Write([]byte("PDF-BYTES"))
+	return int64(n), err
 }
 
 // TestSearchAndAttachmentSave drives P2 UI: local full-text search with

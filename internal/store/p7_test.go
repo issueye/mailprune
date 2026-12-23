@@ -99,7 +99,7 @@ func TestServerCountsAndPagination(t *testing.T) {
 		}
 	}
 	if _, err := st.EnqueueOp(PendingOp{
-		AccountID: account.ID, MessageID: unseenID, Kind: mail.OpMarkSeen,
+		AccountID: account.ID, LocalMessageID: unseenID, Kind: mail.OpMarkSeen,
 		FolderID: folder.ID, FolderName: "INBOX", UID: 349, UIDValidity: 42,
 	}); err != nil {
 		t.Fatal(err)

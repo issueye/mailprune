@@ -9,7 +9,7 @@ import (
 	components "github.com/oneo-me/onevra/source/components"
 
 	"github.com/learningdog1/mailprune/internal/mail"
-	"github.com/learningdog1/mailprune/internal/store"
+	"github.com/learningdog1/mailprune/internal/mailbox"
 )
 
 // doOp runs one local operation (optimistic, queued for replay) and
@@ -91,7 +91,7 @@ func (s *uiState) bulkBar(c *gui.Context) {
 
 // detailOps is the operation row under the detail header: seen/star
 // toggles, archive, delete (two-step), and move targets.
-func (s *uiState) detailOps(c *gui.Context, m *store.Message) {
+func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 	t := c.Theme()
 	gui.Column(c).FillWidth().Gap(6).Children(func() {
 		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
@@ -202,7 +202,7 @@ func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 	}
 }
 
-func opLabel(op store.PendingOp) string {
+func opLabel(op mailbox.PendingOp) string {
 	switch op.Kind {
 	case mail.OpMarkSeen:
 		return "标为已读"
@@ -250,7 +250,7 @@ func (s *uiState) pendingPane(c *gui.Context) {
 					gui.Text(c, opLabel(op)+" · "+subject).Bold().SingleLine()
 					gui.Text(c, op.AccountEmail+" · "+op.FolderName).FontSize(12).
 						TextColor(t.TextMuted).SingleLine()
-					if op.State == store.OpConflict {
+					if op.State == mailbox.OpConflict {
 						gui.Text(c, "冲突 · 待处理").FontSize(12).TextColor(t.Danger)
 					} else {
 						state := "待同步"
@@ -267,7 +267,7 @@ func (s *uiState) pendingPane(c *gui.Context) {
 							s.retryPendingOp(op)
 						}
 						dismiss := "取消操作"
-						if op.State == store.OpConflict {
+						if op.State == mailbox.OpConflict {
 							dismiss = "忽略冲突"
 						}
 						if components.Button(c, dismiss, components.ButtonOutline).Clicked() {
@@ -282,7 +282,7 @@ func (s *uiState) pendingPane(c *gui.Context) {
 	})
 }
 
-func (s *uiState) retryPendingOp(op store.PendingOp) {
+func (s *uiState) retryPendingOp(op mailbox.PendingOp) {
 	s.runAsync(func() {
 		_ = s.app.Mailbox.RetryPendingOp(context.Background(), op.ID)
 		_ = s.app.Mailbox.ProcessPendingOps(context.Background(), op.AccountID)

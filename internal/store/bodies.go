@@ -71,6 +71,13 @@ func (s *Store) backfillAttachments() error {
 				return fmt.Errorf("store: backfill attachments: %w", err)
 			}
 		}
+		// The metadata now lives in the attachments table; clearing
+		// the legacy JSON keeps every later Open from rescanning
+		// (and re-inserting) the same rows forever.
+		if _, err := s.db.Exec(`UPDATE messages SET attachments_json='[]'
+			WHERE id=?`, item.id); err != nil {
+			return fmt.Errorf("store: backfill attachments clear: %w", err)
+		}
 	}
 	return nil
 }
@@ -189,10 +196,15 @@ func (s *Store) SaveBody(messageID int64, body mail.BodyContent, attachments []m
 	}
 	if _, err := tx.Exec(`UPDATE messages SET snippet=?,
 		references_hdr=CASE WHEN ? != '' THEN ? ELSE references_hdr END,
-		cc_addrs=CASE WHEN cc_addrs='' THEN ? ELSE cc_addrs END
+		to_addrs=CASE WHEN to_addrs='' THEN ? ELSE to_addrs END,
+		cc_addrs=CASE WHEN cc_addrs='' THEN ? ELSE cc_addrs END,
+		bcc_addrs=CASE WHEN bcc_addrs='' THEN ? ELSE bcc_addrs END,
+		reply_to_name=CASE WHEN reply_to_addr='' THEN ? ELSE reply_to_name END,
+		reply_to_addr=CASE WHEN reply_to_addr='' THEN ? ELSE reply_to_addr END
 		WHERE id=?`,
 		snippetOf(body.Text), body.References, body.References,
-		body.CcAddrs, messageID); err != nil {
+		body.ToAddrs, body.CcAddrs, body.BccAddrs,
+		body.ReplyToName, body.ReplyToAddr, messageID); err != nil {
 		return err
 	}
 	// Existing rows, for stale deletion and download adoption.
@@ -370,7 +382,7 @@ func (s *Store) Search(q SearchQuery) ([]Message, error) {
 			useFTS = false
 		}
 	}
-	query := `SELECT ` + messageColumns + ` FROM messages m
+	query := `SELECT ` + messageSummaryColumns + ` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
 		JOIN folders f ON f.id=m.folder_id
 		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE `

@@ -38,8 +38,8 @@ func seedStore(t *testing.T) (*Store, Account, Folder) {
 // substrings, short terms fall back to LIKE, filters narrow.
 func TestBodyAndSearch(t *testing.T) {
 	st, account, folder := seedStore(t)
-	if version, err := st.SchemaVersion(); err != nil || version != 8 {
-		t.Fatalf("schema version = %d, %v; want 8", version, err)
+	if version, err := st.SchemaVersion(); err != nil || version != 9 {
+		t.Fatalf("schema version = %d, %v; want 9", version, err)
 	}
 	err := st.ApplyFolderSync(account.ID, folder.ID, mail.FolderSync{
 		Folder: folder.Folder, UIDValidity: 1, UIDNext: 3,
@@ -180,8 +180,8 @@ func TestMigrateV2ToV3Backfills(t *testing.T) {
 		t.Fatalf("Open v2 db: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if version, _ := st.SchemaVersion(); version != 8 {
-		t.Fatalf("version = %d, want 8", version)
+	if version, _ := st.SchemaVersion(); version != 9 {
+		t.Fatalf("version = %d, want 9", version)
 	}
 	message, err := st.GetMessage(1)
 	if err != nil || message.Message.BodyText != "旧正文内容可搜索" ||

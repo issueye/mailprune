@@ -92,7 +92,7 @@ func (b *Box) Decrypt(encoded string) (string, error) {
 	}
 	plain, err := b.aead.Open(nil, raw[:ns], raw[ns:], nil)
 	if err != nil {
-		return "", fmt.Errorf("secretbox: open: %w", err)
+		return "", fmt.Errorf("secretbox: decryption failed (wrong key or corrupted data): %w", err)
 	}
 	return string(plain), nil
 }
@@ -123,12 +123,25 @@ func loadOrCreateKey(path string) ([]byte, error) {
 		if len(raw) != KeySize {
 			return nil, fmt.Errorf("%w: %s holds %d bytes, want %d", ErrNoKey, path, len(raw), KeySize)
 		}
+		// Tighten a key file left group/world-readable (copied
+		// backup, permissive umask, restored archive): the key
+		// decrypts every credential, so 0600 is not optional.
+		if info, statErr := os.Stat(path); statErr == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%w: %s is not a regular file", ErrNoKey, path)
+			}
+			if info.Mode().Perm()&0o077 != 0 {
+				if chmodErr := os.Chmod(path, 0o600); chmodErr != nil {
+					return nil, fmt.Errorf("secretbox: key file %s is readable by others and cannot be tightened: %w", path, chmodErr)
+				}
+			}
+		}
 		return raw, nil
 	}
 	if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("secretbox: read key: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("secretbox: create directory: %w", err)
 	}
 	key, err := GenerateKey()
@@ -144,9 +157,23 @@ func loadOrCreateKey(path string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("secretbox: create key: %w", err)
 	}
-	defer func() { _ = f.Close() }()
 	if _, err := f.Write(key); err != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("secretbox: write key: %w", err)
+	}
+	// fsync file and directory before the key is used: a crash
+	// that loses the key file after accounts were encrypted with
+	// it loses every credential.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("secretbox: sync key: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("secretbox: close key: %w", err)
+	}
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 	return key, nil
 }

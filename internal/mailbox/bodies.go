@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,7 +223,7 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (s
 		}
 		// File vanished (user cleaned the data dir): refetch below.
 	}
-	message, err := s.store.GetMessage(attachment.MessageID)
+	message, err := s.store.GetMessageSummary(attachment.MessageID)
 	if err != nil {
 		return store.Attachment{}, err
 	}
@@ -260,26 +261,27 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (s
 	if err != nil {
 		return store.Attachment{}, err
 	}
-	data, err := fetcher.FetchAttachment(ctx, account.Settings, secret,
-		message.FolderName, message.Message.UID,
-		attachment.Meta.PartID, attachment.Meta.Encoding)
+	// Stream decoded bytes to a temp file, hashing as they land:
+	// the attachment is never held whole in memory, and a failed
+	// or over-cap download leaves nothing behind.
+	download := func(secret string) (string, string, int64, error) {
+		return s.storeAttachmentStream(func(w io.Writer) (int64, error) {
+			return fetcher.FetchAttachment(ctx, account.Settings, secret,
+				message.FolderName, message.Message.UID,
+				attachment.Meta.PartID, attachment.Meta.Encoding, w)
+		})
+	}
+	relPath, digest, size, err := download(secret)
 	if err != nil && s.handleAuthFailure(ctx, message.AccountID, err) {
 		if fresh, credErr := s.credential(ctx, message.AccountID); credErr == nil {
-			data, err = fetcher.FetchAttachment(ctx, account.Settings, fresh,
-				message.FolderName, message.Message.UID,
-				attachment.Meta.PartID, attachment.Meta.Encoding)
+			relPath, digest, size, err = download(fresh)
 		}
 	}
 	if err != nil {
 		return store.Attachment{}, err
 	}
-	relPath, err := s.storeAttachmentBytes(data)
-	if err != nil {
-		return store.Attachment{}, err
-	}
-	sum := sha256.Sum256(data)
 	if err := s.store.MarkAttachmentDownloaded(attachment.ID,
-		hex.EncodeToString(sum[:]), relPath, int64(len(data))); err != nil {
+		digest, relPath, size); err != nil {
 		return store.Attachment{}, err
 	}
 	return s.store.GetAttachment(attachment.ID)
@@ -289,34 +291,59 @@ func (s *Service) attachmentPath(relPath string) string {
 	return filepath.Join(s.AttachmentsDir, filepath.FromSlash(relPath))
 }
 
-// storeAttachmentBytes writes bytes content-addressed, deduplicating.
-func (s *Service) storeAttachmentBytes(data []byte) (string, error) {
+// storeAttachmentStream lands streamed bytes content-addressed
+// (attachments/<sha256-prefix>/<sha256>), hashing while writing to a
+// temp file in the same directory and renaming into place, so a
+// crash or failure never leaves a partial file at the final path.
+// Identical bytes deduplicate to the existing file.
+func (s *Service) storeAttachmentStream(
+	write func(w io.Writer) (int64, error)) (relPath, digest string, size int64, err error) {
 	if s.AttachmentsDir == "" {
-		return "", fmt.Errorf("附件目录未配置")
+		return "", "", 0, fmt.Errorf("附件目录未配置")
 	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
-	relPath := digest[:2] + "/" + digest
+	if err := os.MkdirAll(s.AttachmentsDir, 0o700); err != nil {
+		return "", "", 0, err
+	}
+	tmp, err := os.CreateTemp(s.AttachmentsDir, ".download-*")
+	if err != nil {
+		return "", "", 0, err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	hash := sha256.New()
+	size, err = write(io.MultiWriter(tmp, hash))
+	if err != nil {
+		_ = tmp.Close()
+		return "", "", 0, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", 0, err
+	}
+	digest = hex.EncodeToString(hash.Sum(nil))
+	relPath = digest[:2] + "/" + digest
 	absPath := s.attachmentPath(relPath)
 	if _, err := os.Stat(absPath); err == nil {
-		return relPath, nil // already stored: dedup
+		return relPath, digest, size, nil // already stored: dedup
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		return "", err
+		return "", "", 0, err
 	}
-	tmp := absPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, absPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := os.Rename(tmpPath, absPath); err != nil {
 		if _, statErr := os.Stat(absPath); statErr == nil {
-			return relPath, nil
+			return relPath, digest, size, nil
 		}
-		return "", err
+		return "", "", 0, err
 	}
-	return relPath, nil
+	return relPath, digest, size, nil
 }
+
+// maxPreviewBytes caps AttachmentBytes (image preview): a huge
+// attachment must not be pulled into memory just to preview it.
+const maxPreviewBytes = 32 << 20
 
 // AttachmentBytes returns a downloaded attachment's bytes (image
 // preview). It does not fetch; call DownloadAttachment first.
@@ -324,17 +351,31 @@ func (s *Service) AttachmentBytes(attachment store.Attachment) ([]byte, error) {
 	if !attachment.Downloaded() {
 		return nil, fmt.Errorf("附件尚未下载")
 	}
-	return os.ReadFile(s.attachmentPath(attachment.StoragePath))
+	if attachment.Meta.Size > maxPreviewBytes {
+		return nil, fmt.Errorf("附件过大（%d MB），不支持预览，请保存后查看",
+			attachment.Meta.Size>>20)
+	}
+	file, err := os.Open(s.attachmentPath(attachment.StoragePath))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	return io.ReadAll(io.LimitReader(file, maxPreviewBytes+1))
 }
 
 // SaveAttachmentCopy copies a downloaded attachment into dir under a
-// traversal-safe version of its filename, suffixing on collision.
-// Returns the written path.
+// traversal-safe version of its filename, suffixing on collision,
+// streaming so a large attachment never loads whole. Returns the
+// written path.
 func (s *Service) SaveAttachmentCopy(attachment store.Attachment, dir string) (string, error) {
-	data, err := s.AttachmentBytes(attachment)
+	if !attachment.Downloaded() {
+		return "", fmt.Errorf("附件尚未下载")
+	}
+	src, err := os.Open(s.attachmentPath(attachment.StoragePath))
 	if err != nil {
 		return "", err
 	}
+	defer func() { _ = src.Close() }()
 	name := SafeFilename(attachment.Meta.Filename)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -345,8 +386,9 @@ func (s *Service) SaveAttachmentCopy(attachment store.Attachment, dir string) (s
 	for i := 1; ; i++ {
 		file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
-			if _, err := file.Write(data); err != nil {
+			if _, err := io.Copy(file, src); err != nil {
 				_ = file.Close()
+				_ = os.Remove(target)
 				return "", err
 			}
 			return target, file.Close()

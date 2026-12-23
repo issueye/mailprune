@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/learningdog1/mailprune/internal/mail"
 )
@@ -43,17 +44,19 @@ func needsIDHandshake(settings mail.Settings) bool {
 // "* ID NIL" until finish is called.
 type idFilterConn struct {
 	net.Conn
-	in   []byte // raw bytes not yet line-processed
-	out  []byte // processed bytes ready for the library
-	done bool
+	in  []byte // raw bytes not yet line-processed
+	out []byte // processed bytes ready for the library
+	// done is set by the dial goroutine while the library's reader
+	// goroutine is in Read/process, hence atomic.
+	done atomic.Bool
 	err  error // sticky read error, delivered after out drains
 }
 
-func (c *idFilterConn) finish() { c.done = true }
+func (c *idFilterConn) finish() { c.done.Store(true) }
 
 func (c *idFilterConn) Read(p []byte) (int, error) {
 	for len(c.out) == 0 {
-		if c.done && len(c.in) == 0 {
+		if c.done.Load() && len(c.in) == 0 {
 			return c.Conn.Read(p)
 		}
 		if c.err != nil {
@@ -82,7 +85,7 @@ func (c *idFilterConn) Read(p []byte) (int, error) {
 // responses. An incomplete final line stays buffered.
 func (c *idFilterConn) process() {
 	for {
-		if c.done {
+		if c.done.Load() {
 			c.out = append(c.out, c.in...)
 			c.in = nil
 			return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/learningdog1/mailprune/internal/mail"
@@ -122,6 +123,15 @@ func (s *Service) Message(ctx context.Context, id int64) (store.Message, error) 
 // round. The status only reads ok after commits; partial rounds
 // (more envelopes remain) say so and the worker continues at once.
 func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
+	// Per-account mutex: worker, manual sync and re-auth kicks for
+	// the same account serialize instead of interleaving folder
+	// commits, overwriting each other's status, or notifying the
+	// same new mail twice. Other accounts sync in parallel.
+	unlock := s.syncLocks.lock(accountID)
+	defer func() {
+		unlock()
+		s.notifyStateChanged(accountID)
+	}()
 	if s.syncer == nil {
 		return fmt.Errorf("同步引擎未配置")
 	}
@@ -240,21 +250,34 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	return nil
 }
 
-// SyncAll syncs every enabled account; one failure does not stop others.
+// SyncAll syncs every enabled account in parallel (per-account
+// locks keep same-account rounds serialized); one failure does not
+// stop or delay the others.
 func (s *Service) SyncAll(ctx context.Context) error {
 	accounts, err := s.store.ListAccounts()
 	if err != nil {
 		return err
 	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
 	var firstErr error
 	for _, account := range accounts {
 		if !account.Enabled {
 			continue
 		}
-		if err := s.SyncAccount(ctx, account.ID); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		wg.Add(1)
+		go func(accountID int64) {
+			defer wg.Done()
+			if err := s.SyncAccount(ctx, accountID); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
+		}(account.ID)
 	}
+	wg.Wait()
 	return firstErr
 }
 

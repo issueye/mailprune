@@ -12,4 +12,6 @@
 | P6 | 数据安全批：charset 转码、附件 part 编号、MOVE/EXPUNGE 守卫、发送幂等、UIDValidity/文件夹/删账号清理 | 假服务器开关（无 IDLE/UIDPLUS、COPY 失败、GBK、auth 顺序）下集成测试证明不丢不重不误伤 | 完成（本地提交，未推送） |
 | P7 | 真实服务器批：OAuth secret/state、worker 恢复/singleflight、同步分片与老邮件回补、Gmail 标签语义/SPECIAL-USE、163 ID 握手、手动 STARTTLS 与配置校验 | 假服务器（Gmail 标签、RequireID、单夹失败）+ 针对性测试证明不忙循环、不丢整轮、未读准确 | 完成（本地提交，未推送；真实账号冒烟仍待凭据） |
 
+| P8 | 队列竞态批：离线队列 FIFO/连接失败不计次/移动幂等、草稿竞态与远程草稿编辑、Reply-To/逗号显示名、per-account 并发互斥、通知判定/勿扰默认开/角标、后台刷新 UI、列表摘要与内存上限流式、日志轮转脱敏/解密明示/密钥收紧、docs 对齐与 UI 不 import store | 针对性测试 + 并发 -race 证明不越序、不重复、不误删、不通知风暴 | 完成（本地提交，未推送；真实账号冒烟仍待凭据） |
+
 每阶段一个提交、契约/文档先行、全量自检（gofmt/vet/test/红线 grep）。

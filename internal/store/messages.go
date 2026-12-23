@@ -178,7 +178,8 @@ func (s *Store) FolderCursors(accountID int64) (map[string]mail.FolderCursor, er
 	rows, err := s.db.Query(`SELECT f.name, f.uid_validity,
 		COALESCE((SELECT MAX(m.uid) FROM messages m WHERE m.folder_id=f.id), 0),
 		COALESCE((SELECT MIN(m.uid) FROM messages m WHERE m.folder_id=f.id), 0),
-		(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id)
+		(SELECT COUNT(*) FROM messages m WHERE m.folder_id=f.id),
+		f.last_sync_at
 		FROM folders f WHERE f.account_id=?`, accountID)
 	if err != nil {
 		return nil, err
@@ -188,10 +189,12 @@ func (s *Store) FolderCursors(accountID int64) (map[string]mail.FolderCursor, er
 	for rows.Next() {
 		var name string
 		var cursor mail.FolderCursor
+		var lastSyncAt int64
 		if err := rows.Scan(&name, &cursor.UIDValidity, &cursor.MaxUID,
-			&cursor.MinUID, &cursor.Stored); err != nil {
+			&cursor.MinUID, &cursor.Stored, &lastSyncAt); err != nil {
 			return nil, err
 		}
+		cursor.Synced = lastSyncAt > 0
 		out[name] = cursor
 	}
 	return out, rows.Err()
@@ -305,20 +308,26 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		// blank already-read mail).
 		res, err := tx.Exec(`INSERT INTO messages
 			(account_id, folder_id, uid, message_id, subject, from_name, from_addr,
-			 to_addrs, cc_addrs, references_hdr, date_ms, snippet, body_text,
+			 reply_to_name, reply_to_addr, to_addrs, cc_addrs, bcc_addrs,
+			 references_hdr, date_ms, snippet, body_text,
 			 remote_images, seen, flagged, has_attachments, size, attachments_json)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, '[]')
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, '[]')
 			ON CONFLICT(folder_id, uid) DO UPDATE SET
 				message_id=excluded.message_id, subject=excluded.subject,
 				from_name=excluded.from_name, from_addr=excluded.from_addr,
+				reply_to_name=excluded.reply_to_name,
+				reply_to_addr=excluded.reply_to_addr,
 				to_addrs=excluded.to_addrs, cc_addrs=excluded.cc_addrs,
+				bcc_addrs=CASE WHEN excluded.bcc_addrs != ''
+					THEN excluded.bcc_addrs ELSE messages.bcc_addrs END,
 				references_hdr=CASE WHEN excluded.references_hdr != ''
 					THEN excluded.references_hdr ELSE messages.references_hdr END,
 				date_ms=excluded.date_ms,
 				seen=excluded.seen, flagged=excluded.flagged,
 				has_attachments=excluded.has_attachments, size=excluded.size`,
 			accountID, folderID, m.UID, m.MessageID, m.Subject, m.FromName, m.FromAddr,
-			m.ToAddrs, m.CcAddrs, m.References, m.DateUnixMilli, m.Snippet,
+			m.ReplyToName, m.ReplyToAddr, m.ToAddrs, m.CcAddrs, m.BccAddrs,
+			m.References, m.DateUnixMilli, m.Snippet,
 			boolToInt(m.Seen), boolToInt(m.Flagged), boolToInt(m.HasAttachments),
 			m.Size)
 		if err != nil {
@@ -459,12 +468,26 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 }
 
 // messageColumns expects joins: accounts a, folders f, and
-// LEFT JOIN message_bodies b ON b.message_id=m.id.
-const messageColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
-	m.uid, m.message_id, m.subject, m.from_name, m.from_addr, m.to_addrs,
-	m.cc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
+// LEFT JOIN message_bodies b ON b.message_id=m.id. The detail form
+// carries the full body text and links; the summary form (list and
+// search) deliberately selects empty placeholders for both, so
+// rendering 200 rows never loads 200 bodies into memory — the
+// detail pane fetches the one body it shows via GetMessage.
+// BodyFetched/remote-image flags still ride along in summaries.
+const messageDetailColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
+	m.uid, m.message_id, m.subject, m.from_name, m.from_addr,
+	m.reply_to_name, m.reply_to_addr, m.to_addrs,
+	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
 	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
 	COALESCE(b.links_json, '[]'), m.seen, m.flagged,
+	m.has_attachments, m.size`
+
+const messageSummaryColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
+	m.uid, m.message_id, m.subject, m.from_name, m.from_addr,
+	m.reply_to_name, m.reply_to_addr, m.to_addrs,
+	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, '', COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
+	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
+	'[]', m.seen, m.flagged,
 	m.has_attachments, m.size`
 
 func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
@@ -475,8 +498,9 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	var links string
 	err := row.Scan(&m.ID, &m.AccountID, &m.AccountEmail, &m.FolderID, &m.FolderName,
 		&m.FolderSpecial, &m.Message.UID, &m.Message.MessageID, &m.Message.Subject,
-		&m.Message.FromName, &m.Message.FromAddr, &m.Message.ToAddrs,
-		&m.Message.CcAddrs, &m.Message.References, &m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText,
+		&m.Message.FromName, &m.Message.FromAddr,
+		&m.Message.ReplyToName, &m.Message.ReplyToAddr, &m.Message.ToAddrs,
+		&m.Message.CcAddrs, &m.Message.BccAddrs, &m.Message.References, &m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText,
 		&fetchedAt, &bodyVersion, &remote, &allowed, &links, &seen, &flagged, &hasAtt,
 		&m.Message.Size)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -510,7 +534,7 @@ func (s *Store) ListMessagesPage(accountID, folderID int64, special mail.Special
 	if offset < 0 {
 		offset = 0
 	}
-	query := `SELECT ` + messageColumns + ` FROM messages m
+	query := `SELECT ` + messageSummaryColumns + ` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
 		JOIN folders f ON f.id=m.folder_id
 		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE `
@@ -546,7 +570,7 @@ func (s *Store) ListMessagesPage(accountID, folderID int64, special mail.Special
 // GetMessage returns one message with body and attachment rows for the
 // detail pane.
 func (s *Store) GetMessage(id int64) (Message, error) {
-	m, err := scanMessage(s.db.QueryRow(`SELECT `+messageColumns+` FROM messages m
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+messageDetailColumns+` FROM messages m
 		JOIN accounts a ON a.id=m.account_id
 		JOIN folders f ON f.id=m.folder_id
 		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE m.id=?`, id))
@@ -562,6 +586,17 @@ func (s *Store) GetMessage(id int64) (Message, error) {
 		m.Message.Attachments = append(m.Message.Attachments, att.Meta)
 	}
 	return m, nil
+}
+
+// GetMessageSummary returns one message without its body text or
+// links (summary columns), for paths that only need identity and
+// envelope — queueing an operation, checking a folder — and must
+// not drag the body along.
+func (s *Store) GetMessageSummary(id int64) (Message, error) {
+	return scanMessage(s.db.QueryRow(`SELECT `+messageSummaryColumns+` FROM messages m
+		JOIN accounts a ON a.id=m.account_id
+		JOIN folders f ON f.id=m.folder_id
+		LEFT JOIN message_bodies b ON b.message_id=m.id WHERE m.id=?`, id))
 }
 
 // UnreadByAccount returns inbox unread counts keyed by account id,

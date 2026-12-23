@@ -18,15 +18,25 @@ type Snapshot struct {
 	Notifications *bool `json:"notifications,omitempty"`
 	// QuietHours silences notification popups (badge still updates)
 	// between QuietStart and QuietEnd local hours, e.g. 22 → 8.
-	QuietHours bool `json:"quietHours,omitempty"`
-	QuietStart int  `json:"quietStart,omitempty"`
-	QuietEnd   int  `json:"quietEnd,omitempty"`
+	// Pointer so an absent field means the default (on — quiet
+	// hours are opt-out), while an explicit false is honored.
+	QuietHours *bool `json:"quietHours,omitempty"`
+	QuietStart int   `json:"quietStart,omitempty"`
+	QuietEnd   int   `json:"quietEnd,omitempty"`
 }
 
 // Defaults returns the built-in configuration.
 func Defaults() Snapshot {
 	on := true
-	return Snapshot{LogLevel: "info", Notifications: &on, QuietStart: 22, QuietEnd: 8}
+	quiet := true
+	return Snapshot{LogLevel: "info", Notifications: &on,
+		QuietHours: &quiet, QuietStart: 22, QuietEnd: 8}
+}
+
+// QuietHoursEnabled reports the effective quiet-hours switch
+// (default on, 22 → 8).
+func (s Snapshot) QuietHoursEnabled() bool {
+	return s.QuietHours == nil || *s.QuietHours
 }
 
 // NotificationsEnabled reports the effective notification switch.
@@ -58,7 +68,9 @@ func Open(path string) (*Store, error) {
 		if file.Notifications != nil {
 			s.snap.Notifications = file.Notifications
 		}
-		s.snap.QuietHours = file.QuietHours
+		if file.QuietHours != nil {
+			s.snap.QuietHours = file.QuietHours
+		}
 		if file.QuietStart != 0 || file.QuietEnd != 0 {
 			s.snap.QuietStart, s.snap.QuietEnd = file.QuietStart, file.QuietEnd
 		}

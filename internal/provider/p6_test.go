@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -164,8 +165,10 @@ func TestNestedMultipartPartIDs(t *testing.T) {
 	for partID, wantBytes := range map[string]string{
 		"2.2": "PNGDATA", "2.3": "GIFDATA", "3": "PDFDATA",
 	} {
-		data, err := g.FetchAttachment(ctx, settings, fake.Pass,
-			"INBOX", uid, partID, "base64")
+		var buf bytes.Buffer
+		_, err := g.FetchAttachment(ctx, settings, fake.Pass,
+			"INBOX", uid, partID, "base64", &buf)
+		data := buf.Bytes()
 		if err != nil || string(data) != wantBytes {
 			t.Fatalf("part %s = %q, %v; want %q", partID, data, err, wantBytes)
 		}
