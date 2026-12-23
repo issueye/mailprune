@@ -1,0 +1,242 @@
+// Package store is SQLite persistence. Account secrets are encrypted with
+// secretbox before they reach the database and masked on every way out;
+// only Secret() returns plaintext, for the connection path alone.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/learningdog1/mailprune/internal/mail"
+	"github.com/learningdog1/mailprune/internal/secretbox"
+)
+
+// ErrNotFound means the row does not exist.
+var ErrNotFound = errors.New("store: not found")
+
+// Store owns the database handle.
+type Store struct {
+	db  *sql.DB
+	box *secretbox.Box
+}
+
+// Account is one stored account. SecretMask is the only secret-shaped field
+// that ever leaves the store in a list or detail read.
+type Account struct {
+	ID         int64
+	Settings   mail.Settings
+	SecretMask string
+	Enabled    bool
+	CreatedAt  int64
+	UpdatedAt  int64
+}
+
+// Open opens (creating if needed) the SQLite file at path.
+func Open(path string, box *secretbox.Box) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, box: box}
+	if err := s.Migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// OpenMemory is the test store.
+func OpenMemory(box *secretbox.Box) (*Store, error) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, box: box}
+	if err := s.Migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Migrate creates the schema. Idempotent.
+func (s *Store) Migrate() error {
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS accounts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		email TEXT NOT NULL UNIQUE,
+		display_name TEXT NOT NULL DEFAULT '',
+		provider_kind TEXT NOT NULL DEFAULT 'manual',
+		imap_host TEXT NOT NULL,
+		imap_port INTEGER NOT NULL,
+		imap_security TEXT NOT NULL DEFAULT 'tls',
+		smtp_host TEXT NOT NULL,
+		smtp_port INTEGER NOT NULL,
+		smtp_security TEXT NOT NULL DEFAULT 'tls',
+		auth_kind TEXT NOT NULL DEFAULT 'password',
+		secret_encrypted TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	)`)
+	if err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	return nil
+}
+
+// Close releases the database.
+func (s *Store) Close() {
+	if s.db != nil {
+		_ = s.db.Close()
+	}
+}
+
+const accountColumns = `id, email, display_name, provider_kind,
+	imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security,
+	auth_kind, secret_encrypted, enabled, created_at, updated_at`
+
+func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Account, error) {
+	var a Account
+	var encrypted string
+	var enabled int
+	err := row.Scan(&a.ID, &a.Settings.Email, &a.Settings.DisplayName, &a.Settings.ProviderKind,
+		&a.Settings.IMAPHost, &a.Settings.IMAPPort, &a.Settings.IMAPSecurity,
+		&a.Settings.SMTPHost, &a.Settings.SMTPPort, &a.Settings.SMTPSecurity,
+		&a.Settings.AuthKind, &encrypted, &enabled, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return Account{}, err
+	}
+	a.Enabled = enabled != 0
+	if box != nil && encrypted != "" {
+		if plain, err := box.Decrypt(encrypted); err == nil {
+			a.SecretMask = secretbox.Mask(plain)
+		}
+	}
+	return a, nil
+}
+
+// CreateAccount encrypts the secret and inserts the account.
+func (s *Store) CreateAccount(settings mail.Settings, secret string) (Account, error) {
+	encrypted, err := s.box.Encrypt(secret)
+	if err != nil {
+		return Account{}, err
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`INSERT INTO accounts
+		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
+		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
+		 created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		settings.Email, settings.DisplayName, settings.ProviderKind,
+		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
+		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
+		settings.AuthKind, encrypted, now, now)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)
+		}
+		return Account{}, fmt.Errorf("store: create account: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.GetAccount(id)
+}
+
+// UpdateAccount rewrites settings; an empty secret keeps the stored one.
+func (s *Store) UpdateAccount(id int64, settings mail.Settings, secret string, enabled bool) (Account, error) {
+	now := time.Now().UnixMilli()
+	var err error
+	if secret != "" {
+		var encrypted string
+		encrypted, err = s.box.Encrypt(secret)
+		if err != nil {
+			return Account{}, err
+		}
+		_, err = s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
+			imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
+			smtp_security=?, auth_kind=?, secret_encrypted=?, enabled=?, updated_at=?
+			WHERE id=?`,
+			settings.Email, settings.DisplayName, settings.ProviderKind,
+			settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
+			settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
+			settings.AuthKind, encrypted, boolToInt(enabled), now, id)
+	} else {
+		_, err = s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
+			imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
+			smtp_security=?, auth_kind=?, enabled=?, updated_at=? WHERE id=?`,
+			settings.Email, settings.DisplayName, settings.ProviderKind,
+			settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
+			settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
+			settings.AuthKind, boolToInt(enabled), now, id)
+	}
+	if err != nil {
+		return Account{}, fmt.Errorf("store: update account: %w", err)
+	}
+	return s.GetAccount(id)
+}
+
+// ListAccounts returns every account, oldest first, secrets masked.
+func (s *Store) ListAccounts() ([]Account, error) {
+	rows, err := s.db.Query(`SELECT ` + accountColumns + ` FROM accounts ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Account{}
+	for rows.Next() {
+		a, err := scanAccount(rows, s.box)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetAccount returns one account, secret masked.
+func (s *Store) GetAccount(id int64) (Account, error) {
+	a, err := scanAccount(s.db.QueryRow(`SELECT `+accountColumns+` FROM accounts WHERE id=?`, id), s.box)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	return a, err
+}
+
+// Secret returns the decrypted secret for the connection path alone.
+// Callers must never log or display it.
+func (s *Store) Secret(id int64) (string, error) {
+	var encrypted string
+	err := s.db.QueryRow(`SELECT secret_encrypted FROM accounts WHERE id=?`, id).Scan(&encrypted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return s.box.Decrypt(encrypted)
+}
+
+// DeleteAccount removes the account row.
+func (s *Store) DeleteAccount(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

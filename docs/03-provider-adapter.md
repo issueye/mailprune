@@ -1,0 +1,32 @@
+# 03 · 服务商适配器
+
+## 1. 为什么需要适配器层
+
+IMAP 是标准协议，但各服务商有私有语义：特殊文件夹命名、授权码登录、
+ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provider`，
+主干（mail/mailbox/UI）只认中立模型。
+
+## 2. P0 接口
+
+- `Presets() []Preset`：服务商预设（名称、域名后缀、IMAP/SMTP 主机端口安全模式、凭据提示）。
+- `PresetForEmail(email) (Preset, bool)`：按域名匹配预设。
+- `Tester` 接口：`TestIMAP(ctx, Settings, secret) ([]mail.Folder, error)`、
+  `TestSMTP(ctx, Settings, secret) error`。通用实现基于
+  emersion/go-imap v2 + go-smtp + go-sasl（纯 Go）；测试用 mock 注入。
+
+## 3. 预设表
+
+| 预设 | IMAP | SMTP | 凭据 |
+| :--- | :--- | :--- | :--- |
+| Gmail | imap.gmail.com:993 tls | smtp.gmail.com:465 tls | 应用专用密码 |
+| Outlook | outlook.office365.com:993 tls | smtp.office365.com:587 starttls | 密码/OAuth（P5） |
+| QQ | imap.qq.com:993 tls | smtp.qq.com:465 tls | 授权码 |
+| 163 | imap.163.com:993 tls | smtp.163.com:465 tls | 授权码 |
+| 126 | imap.126.com:993 tls | smtp.126.com:465 tls | 授权码 |
+| iCloud | imap.mail.me.com:993 tls | smtp.mail.me.com:587 starttls | 应用专用密码 |
+| 企业邮/手动 | 用户填写 | 用户填写 | 密码/授权码 |
+
+## 4. 新增服务商
+
+只在 provider 包内加预设或私有处理，主干零改动；私有扩展
+（如 X-GM-THRID 线程键）映射到 mail 的中立字段，不泄漏到主干。
