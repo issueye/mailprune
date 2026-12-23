@@ -73,17 +73,15 @@ func (s *uiState) bulkBar(c *gui.Context) {
 		// Bulk move targets only make sense within one account.
 		if s.viewAccountID != 0 && len(ids) > 0 {
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
+				icon(c, iconMove, 14, t.TextMuted)
 				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
-				for _, f := range s.folders {
-					f := f
-					if components.Button(c, folderLabel(f, false), components.ButtonOutline).Clicked() {
-						s.doOp("已移动", func() error {
-							return s.app.Mailbox.MoveMessages(
-								context.Background(), ids, f.Folder.Name)
-						})
-						s.checked = map[int64]bool{}
-					}
-				}
+				s.moveDropdown(c, &s.bulkMoveChoice, s.folders, 0, func(f mailbox.Folder) {
+					s.doOp("已移动", func() error {
+						return s.app.Mailbox.MoveMessages(
+							context.Background(), ids, f.Folder.Name)
+					})
+					s.checked = map[int64]bool{}
+				})
 			})
 		}
 	})
@@ -94,7 +92,7 @@ func (s *uiState) bulkBar(c *gui.Context) {
 func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 	t := c.Theme()
 	gui.Column(c).FillWidth().Gap(6).Children(func() {
-		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
+		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Wrap().Children(func() {
 			seenLabel := "标为已读"
 			if m.Message.Seen {
 				seenLabel = "标为未读"
@@ -105,25 +103,25 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 						[]int64{m.ID}, !m.Message.Seen)
 				})
 			}
-			starLabel := "☆ 星标"
+			starIcon, starLabel := iconStar, "星标"
 			if m.Message.Flagged {
-				starLabel = "★ 取消星标"
+				starIcon, starLabel = iconStarFill, "取消星标"
 			}
-			if components.Button(c, starLabel, components.ButtonSecondary).Clicked() {
+			if iconButton(c, starIcon, starLabel, components.ButtonSecondary).Clicked() {
 				s.doOp("已更新星标", func() error {
 					return s.app.Mailbox.SetFlagged(context.Background(),
 						[]int64{m.ID}, !m.Message.Flagged)
 				})
 			}
 			if m.FolderSpecial != mail.SpecialArchive {
-				if components.Button(c, "🗄 归档", components.ButtonSecondary).Clicked() {
+				if iconButton(c, iconArchive, "归档", components.ButtonSecondary).Clicked() {
 					s.doOp("已归档", func() error {
 						return s.app.Mailbox.ArchiveMessages(
 							context.Background(), []int64{m.ID})
 					})
 				}
 			}
-			deleteLabel := "🗑 删除"
+			deleteLabel := "删除"
 			if m.FolderSpecial == mail.SpecialTrash {
 				deleteLabel = "彻底删除"
 			}
@@ -138,26 +136,52 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 				if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
 					s.confirmMsgDelete = 0
 				}
-			} else if components.Button(c, deleteLabel, components.ButtonOutline).Clicked() {
+			} else if iconButton(c, iconTrash, deleteLabel, components.ButtonOutline).Clicked() {
 				s.confirmMsgDelete = m.ID
 			}
 		})
 		if len(s.moveTargets) > 0 {
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
+				icon(c, iconMove, 14, t.TextMuted)
 				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
-				for _, f := range s.moveTargets {
-					if f.ID == m.FolderID {
-						continue
-					}
-					f := f
-					if components.Button(c, folderLabel(f, false), components.ButtonOutline).Clicked() {
-						s.doOp("已移动到"+folderLabel(f, false), func() error {
-							return s.app.Mailbox.MoveMessages(
-								context.Background(), []int64{m.ID}, f.Folder.Name)
-						})
-					}
-				}
+				s.moveDropdown(c, &s.moveChoice, s.moveTargets, m.FolderID, func(f mailbox.Folder) {
+					s.doOp("已移动到"+folderLabel(f, false), func() error {
+						return s.app.Mailbox.MoveMessages(
+							context.Background(), []int64{m.ID}, f.Folder.Name)
+					})
+				})
 			})
+		}
+	})
+}
+
+// moveDropdown is the move-to folder picker: a select instead of a
+// button per folder, so long folder lists never overflow the pane.
+// Picking a folder runs onPick immediately and resets the choice.
+func (s *uiState) moveDropdown(c *gui.Context, choice *string, folders []mailbox.Folder, excludeID int64, onPick func(mailbox.Folder)) {
+	if *choice != "" {
+		picked := *choice
+		*choice = ""
+		for _, f := range folders {
+			if f.Folder.Name == picked && f.ID != excludeID {
+				onPick(f)
+				return
+			}
+		}
+	}
+	sel := components.Select(c, choice)
+	sel.Trigger.Label("移动到文件夹")
+	sel.Trigger.Children(func() {
+		components.Text(c, "选择文件夹").SingleLine()
+	})
+	sel.Popup(func(panel gui.Element) {
+		for _, f := range folders {
+			if f.ID == excludeID {
+				continue
+			}
+			item := sel.Item(f.Folder.Name)
+			label := folderLabel(f, false)
+			item.Children(func() { components.Text(c, label).SingleLine() })
 		}
 	})
 }
@@ -174,7 +198,7 @@ func (s *uiState) pendingRow(c *gui.Context, narrow bool) {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
-		gui.Text(c, "⏳")
+		icon(c, iconClock, 16, t.TextMuted)
 		if !narrow {
 			label := gui.Text(c, "待同步").Grow(1).SingleLine()
 			if s.showPending {

@@ -23,6 +23,9 @@ type Snapshot struct {
 	QuietHours *bool `json:"quietHours,omitempty"`
 	QuietStart int   `json:"quietStart,omitempty"`
 	QuietEnd   int   `json:"quietEnd,omitempty"`
+	// ListWidth is the message-list pane width in DIPs (draggable
+	// divider, P10); 0 means the default.
+	ListWidth int `json:"listWidth,omitempty"`
 }
 
 // Defaults returns the built-in configuration.
@@ -73,6 +76,9 @@ func Open(path string) (*Store, error) {
 		}
 		if file.QuietStart != 0 || file.QuietEnd != 0 {
 			s.snap.QuietStart, s.snap.QuietEnd = file.QuietStart, file.QuietEnd
+		}
+		if file.ListWidth != 0 {
+			s.snap.ListWidth = file.ListWidth
 		}
 	case os.IsNotExist(err):
 		if err := s.write(); err != nil {

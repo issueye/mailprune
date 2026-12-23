@@ -375,8 +375,9 @@ func (s *uiState) composePanel(c *gui.Context) {
 					total += att.Size
 					gui.Row(c).Key(fmt.Sprintf("catt-%d", i)).Padding(4, 8).Radius(8).
 						Gap(6).Background(t.Background).AlignItems(gui.Center).Children(func() {
-						gui.Text(c, "📎 "+att.Filename+" · "+fmtSize(att.Size)).FontSize(12)
-						if components.Button(c, "✕", components.ButtonSecondary).Clicked() {
+						icon(c, iconClip, 13, t.TextMuted)
+						gui.Text(c, att.Filename+" · "+fmtSize(att.Size)).FontSize(12)
+						if iconButton(c, iconX, "移除附件", components.ButtonSecondary).Clicked() {
 							s.cAttachments = append(s.cAttachments[:i], s.cAttachments[i+1:]...)
 						}
 					})
@@ -449,7 +450,10 @@ func (s *uiState) draftRows(c *gui.Context) {
 					if subject == "" {
 						subject = "（无主题）"
 					}
-					gui.Text(c, "📝 "+subject).SingleLine()
+					gui.Row(c).Gap(6).AlignItems(gui.Center).Children(func() {
+						icon(c, iconDraft, 14, t.TextMuted)
+						gui.Text(c, subject).SingleLine()
+					})
 					sub := draft.To
 					if draft.Dirty {
 						sub += " · 待同步"
@@ -483,7 +487,7 @@ func (s *uiState) outboxRow(c *gui.Context, narrow bool) {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
-		gui.Text(c, "📮")
+		icon(c, iconOutbox, 16, t.TextMuted)
 		if !narrow {
 			label := gui.Text(c, "发件箱").Grow(1).SingleLine()
 			if s.showOutbox {

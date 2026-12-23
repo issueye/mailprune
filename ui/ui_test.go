@@ -145,12 +145,20 @@ func TestThreePaneMultiAccount(t *testing.T) {
 		t.Fatalf("recipient label missing; texts: %v", tt.Texts())
 	}
 
-	// Switch to the Gmail account via the switcher.
+	// Switch to the Gmail account via the account modal: open it,
+	// pick the account in the left column, switch from the right.
 	if err := tt.Click("统一收件箱"); err != nil {
-		t.Fatalf("open switcher: %v", err)
+		t.Fatalf("open account modal: %v", err)
 	}
 	tt.Frame()
+	if !state.accountModal || !tt.HasText("账号管理") {
+		t.Fatalf("account modal missing; texts: %v", tt.Texts())
+	}
 	if err := tt.Click("user@gmail.com"); err != nil {
+		t.Fatalf("pick account: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("切换到该账号"); err != nil {
 		t.Fatalf("switch account: %v", err)
 	}
 	tt.Frame()
@@ -234,7 +242,7 @@ func TestSearchAndAttachmentSave(t *testing.T) {
 		t.Fatalf("filter click: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("有附件 ✓") || !tt.HasText("发布计划确认") {
+	if !tt.HasText("有附件（已选）") || !tt.HasText("发布计划确认") {
 		t.Fatalf("filtered results wrong; texts: %v", tt.Texts())
 	}
 
@@ -307,7 +315,7 @@ func TestComposeSendAndReply(t *testing.T) {
 	state := newUIState(a)
 	tt := gui.NewTester(state.view, 1240, 900)
 	tt.Frame()
-	if err := tt.Click("✎ 写邮件"); err != nil {
+	if err := tt.Click("写邮件"); err != nil {
 		t.Fatalf("open compose: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
@@ -342,7 +350,7 @@ func TestComposeSendAndReply(t *testing.T) {
 		t.Fatalf("select: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("↩ 回复"); err != nil {
+	if err := tt.Click("回复"); err != nil {
 		t.Fatalf("reply click: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
@@ -428,12 +436,13 @@ func TestOfflineOpsUI(t *testing.T) {
 		t.Fatalf("mark seen: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
-	if err := tt.Click("☆ 星标"); err != nil {
+	if err := tt.Click("星标"); err != nil {
 		t.Fatalf("star: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
-	if !tt.HasText("★ 第一封") {
-		t.Fatalf("star not shown in list; texts: %v", tt.Texts())
+	// Star is an SVG icon now; the detail toggle flips to 取消星标.
+	if !tt.HasText("取消星标") || state.detail == nil || !state.detail.Message.Flagged {
+		t.Fatalf("star not applied; texts: %v", tt.Texts())
 	}
 	if pending, conflict := a.Mailbox.PendingOpCounts(); pending != 2 || conflict != 0 {
 		t.Fatalf("pending=%d conflict=%d, want 2/0", pending, conflict)
@@ -488,7 +497,7 @@ func TestOfflineOpsUI(t *testing.T) {
 		t.Fatalf("reselect: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("🗑 删除"); err != nil {
+	if err := tt.Click("删除"); err != nil {
 		t.Fatalf("delete: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
@@ -537,14 +546,14 @@ func TestOAuthEntryAndNotificationToggle(t *testing.T) {
 	if !a.Mailbox.NotifyPrefs.Enabled {
 		t.Fatal("notifications should default on")
 	}
-	if err := tt.Click("🔔 通知开"); err != nil {
+	if err := tt.Click("通知开"); err != nil {
 		t.Fatalf("toggle off: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
 	if a.Mailbox.NotifyPrefs.Enabled || a.Cfg.Get().NotificationsEnabled() {
 		t.Fatal("toggle off did not persist")
 	}
-	if err := tt.Click("🔕 通知关"); err != nil {
+	if err := tt.Click("通知关"); err != nil {
 		t.Fatalf("toggle on: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()

@@ -1,5 +1,5 @@
 // Package ui is the desktop shell: three-pane mail reading (account
-// switcher + folders, message list, detail) per docs/06-ui-design.md.
+// account modal + folders, message list, detail) per docs/06-ui-design.md.
 // It talks only to the mailbox service.
 package ui
 
@@ -39,11 +39,20 @@ type uiState struct {
 	accounts []mailbox.AccountView
 	// viewAccountID 0 is the unified view across accounts.
 	viewAccountID int64
-	switcherOpen  bool
-	folders       []mailbox.Folder
-	selectedSpec  mail.SpecialUse
-	selectedFold  int64
-	messages      []mailbox.Message
+	// Account management modal (P10): left account list, right detail.
+	accountModal   bool
+	manageSelected int64 // 0 = unified view row
+	editingID      int64 // account being edited in the form, 0 = adding
+	// Draggable list pane width (P10), persisted to config.
+	listWidth      float32
+	listWidthSaved float32
+	// Move-to dropdown choices (folder names), detail + bulk.
+	moveChoice     string
+	bulkMoveChoice string
+	folders        []mailbox.Folder
+	selectedSpec   mail.SpecialUse
+	selectedFold   int64
+	messages       []mailbox.Message
 	// listLimit grows by pageSize on 加载更多; reset on view change.
 	listLimit     int
 	selectedMsg   int64
@@ -129,7 +138,11 @@ type uiState struct {
 
 func newUIState(a *app.App) *uiState {
 	s := &uiState{app: a, presetName: "Gmail", imapPort: "993", smtpPort: "465",
-		selectedSpec: mail.SpecialInbox, listLimit: pageSize}
+		selectedSpec: mail.SpecialInbox, listLimit: pageSize, listWidth: defaultListWidth}
+	if w := a.Cfg.Get().ListWidth; w > 0 {
+		s.listWidth = clampListWidth(float32(w))
+	}
+	s.listWidthSaved = s.listWidth
 	s.applyPreset("Gmail")
 	// New-mail alerts: system notification (unless quiet hours) plus an
 	// in-window banner and the unread badge, always.
@@ -167,6 +180,35 @@ func newUIState(a *app.App) *uiState {
 
 // pageSize is the message-list page; 加载更多 grows the limit.
 const pageSize = 200
+
+// List pane width bounds for the draggable divider (P10).
+const (
+	defaultListWidth = 330
+	minListWidth     = 240
+	maxListWidth     = 560
+)
+
+func clampListWidth(w float32) float32 {
+	if w < minListWidth {
+		return minListWidth
+	}
+	if w > maxListWidth {
+		return maxListWidth
+	}
+	return w
+}
+
+// persistListWidth saves the divider position once it settles
+// (called per frame; writes only on change).
+func (s *uiState) persistListWidth() {
+	s.listWidth = clampListWidth(s.listWidth)
+	if s.listWidth == s.listWidthSaved {
+		return
+	}
+	s.listWidthSaved = s.listWidth
+	w := int(s.listWidth + 0.5)
+	_ = s.app.Cfg.Update(func(snap *config.Snapshot) { snap.ListWidth = w })
+}
 
 // scheduleRefresh coalesces background refresh requests onto the
 // UI thread: the first request arms a short timer, bursts (partial
@@ -368,7 +410,6 @@ func (s *uiState) totalUnread() int {
 func (s *uiState) selectView(accountID int64) {
 	s.listLimit = pageSize
 	s.viewAccountID = accountID
-	s.switcherOpen = false
 	s.checked = map[int64]bool{}
 	s.multiSelect = false
 	s.showPending = false
@@ -499,22 +540,22 @@ func folderLabel(f mailbox.Folder, unified bool) string {
 	return f.Folder.Name
 }
 
-func folderIcon(f mailbox.Folder) string {
+func folderIcon(f mailbox.Folder) *gui.SVG {
 	switch f.Folder.Special {
 	case mail.SpecialInbox:
-		return "📥"
+		return iconInbox
 	case mail.SpecialSent:
-		return "📤"
+		return iconSend
 	case mail.SpecialDrafts:
-		return "📝"
+		return iconDraft
 	case mail.SpecialTrash:
-		return "🗑"
+		return iconTrash
 	case mail.SpecialJunk:
-		return "🚫"
+		return iconJunk
 	case mail.SpecialArchive:
-		return "🗄"
+		return iconArchive
 	}
-	return "📁"
+	return iconFolder
 }
 
 func fmtTime(ms int64) string {
@@ -549,7 +590,8 @@ func (s *uiState) view(c *gui.Context) {
 		if s.notifyBanner != "" {
 			gui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(gui.Center).
 				Background(t.Background.Mix(t.Accent, 0.14)).Children(func() {
-				gui.Text(c, "🔔 "+s.notifyBanner).FontSize(12).Grow(1).SingleLine()
+				icon(c, iconBell, 15, t.Accent)
+				gui.Text(c, s.notifyBanner).FontSize(12).Grow(1).SingleLine()
 				if components.Button(c, "知道了", components.ButtonSecondary).Clicked() {
 					s.notifyBanner = ""
 				}
@@ -591,13 +633,21 @@ func (s *uiState) view(c *gui.Context) {
 			s.rail(c, narrow)
 			if narrow && s.detailOpen && s.detail != nil {
 				s.detailPane(c, true)
-			} else {
+			} else if narrow {
 				s.listPane(c, narrow)
-				if !narrow {
-					s.detailPane(c, false)
+			} else {
+				// Draggable divider between list and detail (P10):
+				// drag or arrow keys resize, double-click resets.
+				split := gui.Split(c, &s.listWidth,
+					func() { s.listPane(c, false) },
+					func() { s.detailPane(c, false) })
+				split.Grow(1).FillHeight().SplitReset(defaultListWidth)
+				if split.Changed() {
+					s.persistListWidth()
 				}
 			}
 		})
+		s.accountModalView(c, width)
 		if s.composeOpen {
 			s.composePanel(c)
 		}
@@ -609,7 +659,7 @@ func (s *uiState) view(c *gui.Context) {
 
 func (s *uiState) header(c *gui.Context) {
 	t := c.Theme()
-	gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(10).Padding(10, 14).
+	gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(10).Padding(10, 14).Wrap().
 		Background(t.Surface).Children(func() {
 		gui.Box(c).Size(28, 28).Radius(8).Center().Background(t.Accent).Children(func() {
 			gui.Text(c, "M").Bold().TextColor(t.AccentText)
@@ -627,7 +677,7 @@ func (s *uiState) header(c *gui.Context) {
 		}
 		components.TextBox(c, &s.search, components.TextBoxOptions{}).
 			Width(220).Placeholder(placeholder)
-		if components.Button(c, "搜索", components.ButtonSecondary).Clicked() {
+		if iconButton(c, iconSearch, "搜索", components.ButtonSecondary).Clicked() {
 			s.listLimit = pageSize
 			s.searchApplied = strings.TrimSpace(s.search)
 			s.selectedMsg = 0
@@ -641,25 +691,25 @@ func (s *uiState) header(c *gui.Context) {
 				s.refresh()
 			}
 		}
-		syncLabel := "↻ 同步"
+		syncLabel := "同步"
 		if s.syncing {
 			syncLabel = "同步中…"
 		}
-		if components.Button(c, syncLabel, components.ButtonSecondary).Clicked() {
+		if iconButton(c, iconSync, syncLabel, components.ButtonSecondary).Clicked() {
 			s.syncNow()
 		}
-		notifyLabel := "🔔 通知开"
+		notifyIcon, notifyLabel := iconBell, "通知开"
 		if !s.app.Mailbox.NotifyPrefs.Enabled {
-			notifyLabel = "🔕 通知关"
+			notifyIcon, notifyLabel = iconBellOff, "通知关"
 		}
-		if components.Button(c, notifyLabel, components.ButtonSecondary).Clicked() {
+		if iconButton(c, notifyIcon, notifyLabel, components.ButtonSecondary).Clicked() {
 			s.toggleNotifications()
 		}
-		quietLabel := "🌙 勿扰开"
+		quietLabel := "勿扰开"
 		if !s.app.Mailbox.NotifyPrefs.QuietHours {
-			quietLabel = "🌙 勿扰关"
+			quietLabel = "勿扰关"
 		}
-		if components.Button(c, quietLabel, components.ButtonSecondary).Clicked() {
+		if iconButton(c, iconMoon, quietLabel, components.ButtonSecondary).Clicked() {
 			s.toggleQuietHours()
 		}
 		themeLabel := "深色"
@@ -669,7 +719,7 @@ func (s *uiState) header(c *gui.Context) {
 		if components.Button(c, themeLabel, components.ButtonSecondary).Clicked() {
 			s.dark = !s.dark
 		}
-		if components.Button(c, "✎ 写邮件", components.ButtonPrimary).Clicked() {
+		if iconButton(c, iconPen, "写邮件", components.ButtonPrimary).Clicked() {
 			if len(s.accounts) == 0 {
 				s.note = "先添加账号再写邮件"
 			} else {
@@ -679,7 +729,7 @@ func (s *uiState) header(c *gui.Context) {
 	})
 }
 
-// rail is the left column: account switcher, folders, sync status.
+// rail is the left column: account card, folders, sync status.
 func (s *uiState) rail(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	railWidth := float32(210)
@@ -689,9 +739,6 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 	gui.Column(c).Width(railWidth).FillHeight().Padding(12, 10).Gap(6).
 		Background(t.Background).Children(func() {
 		s.accountCard(c, narrow)
-		if s.switcherOpen && !narrow {
-			s.switcher(c)
-		}
 		for _, f := range s.folders {
 			s.folderRow(c, f, narrow)
 		}
@@ -700,7 +747,10 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 		gui.Spacer(c)
 		if !narrow {
 			gui.Column(c).Gap(2).Padding(8).Children(func() {
-				gui.Text(c, s.syncStatusLine()).FontSize(11).TextColor(t.TextMuted)
+				gui.Row(c).Gap(6).AlignItems(gui.Center).Children(func() {
+					gui.Box(c).Size(7, 7).Radius(4).Background(s.syncDotColor(c))
+					gui.Text(c, s.syncStatusLine()).FontSize(11).TextColor(t.TextMuted).Grow(1)
+				})
 				gui.Text(c, "凭据加密存于本机").FontSize(11).TextColor(t.TextMuted)
 			})
 		}
@@ -709,7 +759,7 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 
 func (s *uiState) syncStatusLine() string {
 	if s.viewAccountID == 0 {
-		return fmt.Sprintf("● %d 个账号后台同步", len(s.accounts))
+		return fmt.Sprintf("%d 个账号后台同步", len(s.accounts))
 	}
 	v := s.accountView(s.viewAccountID)
 	if v == nil {
@@ -718,19 +768,37 @@ func (s *uiState) syncStatusLine() string {
 	switch v.Status.State {
 	case mailbox.SyncOK:
 		if v.Status.UnsyncedOlder > 0 {
-			return fmt.Sprintf("● 已同步 · 还有 %d 封更早邮件回补中", v.Status.UnsyncedOlder)
+			return fmt.Sprintf("已同步 · 还有 %d 封更早邮件回补中", v.Status.UnsyncedOlder)
 		}
 		if v.Status.Partial {
-			return "● 部分同步，继续拉取中…"
+			return "部分同步，继续拉取中…"
 		}
-		return "● 已同步 · " + fmtTime(v.Status.LastSyncAt)
+		return "已同步 · " + fmtTime(v.Status.LastSyncAt)
 	case mailbox.SyncRunning:
-		return "● 同步中…"
+		return "同步中…"
 	case mailbox.SyncFailed:
-		return "● 同步失败：" + v.Status.Err
+		return "同步失败：" + v.Status.Err
 	default:
-		return "● 未同步，点右上同步"
+		return "未同步，点右上同步"
 	}
+}
+
+func (s *uiState) syncDotColor(c *gui.Context) gui.Color {
+	t := c.Theme()
+	if s.viewAccountID == 0 {
+		return hexColor("#5a9e6f")
+	}
+	if v := s.accountView(s.viewAccountID); v != nil {
+		switch v.Status.State {
+		case mailbox.SyncOK:
+			return hexColor("#5a9e6f")
+		case mailbox.SyncFailed:
+			return t.Danger
+		case mailbox.SyncRunning:
+			return t.Accent
+		}
+	}
+	return t.TextMuted
 }
 
 func avatar(c *gui.Context, label, color string, size float32) {
@@ -740,23 +808,26 @@ func avatar(c *gui.Context, label, color string, size float32) {
 		})
 }
 
+// accountCard is the rail entry; clicking opens the account
+// management modal (quick switching lives in its left column).
 func (s *uiState) accountCard(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	row := gui.Row(c).Key("account-card").FillWidth().Padding(8).Radius(10).Gap(9).
 		AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
-	if row.Hovered() || s.switcherOpen {
+	if row.Hovered() || s.accountModal {
 		row.Background(t.Surface)
 	}
 	row.Children(func() {
 		if s.viewAccountID == 0 {
-			avatar(c, "∑", "#8a6d3b", 32)
+			gui.Box(c).Size(32, 32).Radius(16).Center().Background(hexColor("#8a6d3b")).
+				Children(func() { icon(c, iconLayers, 17, gui.RGBA(255, 255, 255, 1)) })
 			if !narrow {
 				gui.Column(c).Grow(1).Gap(0).Children(func() {
 					gui.Text(c, "统一收件箱").Bold().SingleLine()
 					gui.Text(c, fmt.Sprintf("%d 个账号 · 未读 %d", len(s.accounts), s.totalUnread())).
 						FontSize(11).TextColor(t.TextMuted).SingleLine()
 				})
-				gui.Text(c, "▾").TextColor(t.TextMuted)
+				icon(c, iconChevron, 15, t.TextMuted)
 			}
 		} else if v := s.accountView(s.viewAccountID); v != nil {
 			name := v.Account.Settings.DisplayName
@@ -770,86 +841,116 @@ func (s *uiState) accountCard(c *gui.Context, narrow bool) {
 					gui.Text(c, v.Account.Settings.Email).FontSize(11).
 						TextColor(t.TextMuted).SingleLine()
 				})
-				gui.Text(c, "▾").TextColor(t.TextMuted)
+				icon(c, iconChevron, 15, t.TextMuted)
 			}
 		}
 	})
 	if row.Clicked() {
-		if narrow {
-			// Narrow rail has no room for the dropdown; cycle views.
-			s.cycleView()
-		} else {
-			s.switcherOpen = !s.switcherOpen
-		}
+		s.manageSelected = s.viewAccountID
+		s.pendingDelete = 0
+		s.accountModal = true
 	}
 }
 
-func (s *uiState) cycleView() {
-	ids := []int64{0}
-	for _, a := range s.accounts {
-		ids = append(ids, a.Account.ID)
+func accountStatusText(v mailbox.AccountView) string {
+	if !v.Account.Enabled {
+		return "已停用同步"
 	}
-	for i, id := range ids {
-		if id == s.viewAccountID {
-			s.selectView(ids[(i+1)%len(ids)])
-			return
+	switch v.Status.State {
+	case mailbox.SyncOK:
+		return "已同步 · " + fmtTime(v.Status.LastSyncAt)
+	case mailbox.SyncRunning:
+		return "同步中…"
+	case mailbox.SyncFailed:
+		if v.Status.NeedsReauth {
+			return "OAuth 授权失效，需重新授权"
 		}
+		return "同步失败"
 	}
-	s.selectView(0)
+	return "未同步"
 }
 
-func (s *uiState) switcher(c *gui.Context) {
+// accountModalView is the account management dialog: left column
+// lists unified + accounts (quick switching), right column shows
+// the selected account's detail and actions. Narrow windows stack.
+func (s *uiState) accountModalView(c *gui.Context, width float32) {
+	if !s.accountModal {
+		return
+	}
 	t := c.Theme()
-	gui.Column(c).FillWidth().Padding(6).Radius(12).Gap(2).Background(t.Surface).
-		Border(1, t.Border).Children(func() {
-		s.switcherRow(c, 0, "∑", "#8a6d3b", "统一收件箱", "全部账号聚合", s.totalUnread())
+	gui.Modal(c, &s.accountModal, func() {
+		panelW := float32(720)
+		if width > 0 && width-48 < panelW {
+			panelW = width - 48
+		}
+		stacked := panelW < 560
+		gui.Column(c).Width(panelW).MaxHeight(640).Padding(18).Radius(14).Gap(12).
+			Background(t.Surface).Border(1, t.Border).Children(func() {
+			gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
+				icon(c, iconGear, 17, t.Accent)
+				gui.Text(c, "账号管理").FontSize(16).Bold().Grow(1)
+				if iconButton(c, iconX, "关闭", components.ButtonSecondary).Clicked() {
+					s.accountModal = false
+				}
+			})
+			body := gui.Row(c).FillWidth().Gap(14)
+			if stacked {
+				body = gui.Column(c).FillWidth().Gap(14)
+			}
+			body.Children(func() {
+				s.accountModalList(c, stacked)
+				s.accountModalDetail(c, stacked)
+			})
+		})
+	})
+}
+
+func (s *uiState) accountModalList(c *gui.Context, stacked bool) {
+	t := c.Theme()
+	col := gui.Column(c).Gap(2)
+	if stacked {
+		col.FillWidth()
+	} else {
+		col.Width(250)
+	}
+	col.Children(func() {
+		s.manageRow(c, 0, "", "#8a6d3b", "统一收件箱", "全部账号聚合", s.totalUnread())
 		for _, v := range s.accounts {
 			name := v.Account.Settings.DisplayName
 			if name == "" {
 				name = v.Account.Settings.Email
 			}
-			status := "未同步"
-			switch v.Status.State {
-			case mailbox.SyncOK:
-				status = "已同步 · " + fmtTime(v.Status.LastSyncAt)
-			case mailbox.SyncRunning:
-				status = "同步中…"
-			case mailbox.SyncFailed:
-				status = "同步失败"
-				if v.Status.NeedsReauth {
-					status = "OAuth 授权失效，需重新授权"
-				}
-			}
-			s.switcherRow(c, v.Account.ID, strings.ToUpper(name[:1]), v.Color,
-				v.Account.Settings.Email, status, v.Unread)
+			s.manageRow(c, v.Account.ID, strings.ToUpper(name[:1]), v.Color,
+				v.Account.Settings.Email, accountStatusText(v), v.Unread)
 		}
-		gui.Row(c).FillWidth().Gap(6).Padding(6, 2).Children(func() {
-			if components.Button(c, "＋ 添加账号", components.ButtonSecondary).Clicked() {
-				s.switcherOpen = false
+		gui.Row(c).FillWidth().Padding(8, 2).Children(func() {
+			if iconButton(c, iconPlus, "添加账号", components.ButtonSecondary).Clicked() {
+				s.accountModal = false
+				s.editingID = 0
 				s.showForm = true
 				s.showSecret = false
 			}
-			if components.Button(c, "⚙ 账号管理", components.ButtonSecondary).Clicked() {
-				s.note = "在下方列表删除账号（二次确认）"
-				s.switcherOpen = false
-				s.showForm = false
-				s.pendingDelete = -1 // show management rows in list pane
-			}
 		})
+		_ = t
 	})
 }
 
-func (s *uiState) switcherRow(c *gui.Context, id int64, glyph, color, title, sub string, unread int) {
+func (s *uiState) manageRow(c *gui.Context, id int64, glyph, color, title, sub string, unread int) {
 	t := c.Theme()
-	row := gui.Row(c).Key(fmt.Sprintf("switch-%d", id)).FillWidth().Padding(7, 8).
+	row := gui.Row(c).Key(fmt.Sprintf("manage-%d", id)).FillWidth().Padding(7, 8).
 		Radius(8).Gap(9).AlignItems(gui.Center).Focusable().Cursor(gui.CursorPointer)
-	if s.viewAccountID == id {
+	if s.manageSelected == id {
 		row.Background(t.Background.Mix(t.Accent, 0.12))
 	} else if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
-		avatar(c, glyph, color, 28)
+		if id == 0 {
+			gui.Box(c).Size(28, 28).Radius(14).Center().Background(hexColor(color)).
+				Children(func() { icon(c, iconLayers, 15, gui.RGBA(255, 255, 255, 1)) })
+		} else {
+			avatar(c, glyph, color, 28)
+		}
 		gui.Column(c).Grow(1).Gap(0).Children(func() {
 			gui.Text(c, title).FontSize(12).Bold().SingleLine()
 			gui.Text(c, sub).FontSize(11).TextColor(t.TextMuted).SingleLine()
@@ -861,11 +962,124 @@ func (s *uiState) switcherRow(c *gui.Context, id int64, glyph, color, title, sub
 		}
 	})
 	if row.Clicked() {
+		s.manageSelected = id
 		s.pendingDelete = 0
-		s.selectView(id)
 	}
 }
 
+func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
+	t := c.Theme()
+	col := gui.Column(c).Gap(10)
+	if stacked {
+		col.FillWidth()
+	} else {
+		col.Grow(1)
+	}
+	col.Children(func() {
+		if s.manageSelected == 0 {
+			gui.Text(c, "统一收件箱").FontSize(15).Bold()
+			gui.Text(c, fmt.Sprintf("聚合 %d 个账号的收件箱，未读 %d 封。列表行带账号色条与域名尾标，回复自动用原邮件所属账号。",
+				len(s.accounts), s.totalUnread())).FontSize(12).TextColor(t.TextMuted)
+			if iconButton(c, iconInbox, "切换到统一收件箱", components.ButtonPrimary).Clicked() {
+				s.accountModal = false
+				s.selectView(0)
+			}
+			return
+		}
+		v := s.accountView(s.manageSelected)
+		if v == nil {
+			gui.Text(c, "账号不存在").TextColor(t.TextMuted)
+			return
+		}
+		set := v.Account.Settings
+		gui.Row(c).Gap(10).AlignItems(gui.Center).Children(func() {
+			name := set.DisplayName
+			if name == "" {
+				name = set.Email
+			}
+			avatar(c, strings.ToUpper(name[:1]), v.Color, 36)
+			gui.Column(c).Grow(1).Gap(0).Children(func() {
+				gui.Text(c, name).FontSize(15).Bold().SingleLine()
+				gui.Text(c, set.Email).FontSize(12).TextColor(t.TextMuted).SingleLine()
+			})
+		})
+		gui.Column(c).Gap(3).Children(func() {
+			gui.Text(c, "状态："+accountStatusText(*v)).FontSize(12)
+			gui.Text(c, fmt.Sprintf("未读 %d 封 · 凭据 %s", v.Unread, v.Account.SecretMask)).FontSize(12)
+			gui.Text(c, fmt.Sprintf("IMAP %s:%d · SMTP %s:%d", set.IMAPHost, set.IMAPPort, set.SMTPHost, set.SMTPPort)).
+				FontSize(12).TextColor(t.TextMuted)
+		})
+		gui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+			if iconButton(c, iconMail, "切换到该账号", components.ButtonPrimary).Clicked() {
+				s.accountModal = false
+				s.selectView(v.Account.ID)
+			}
+			if iconButton(c, iconPen, "编辑", components.ButtonSecondary).Clicked() {
+				s.openEditAccount(*v)
+			}
+			enableLabel := "停用同步"
+			if !v.Account.Enabled {
+				enableLabel = "启用同步"
+			}
+			if components.Button(c, enableLabel, components.ButtonSecondary).Clicked() {
+				s.toggleAccountEnabled(*v)
+			}
+		})
+		if v.Status.NeedsReauth {
+			gui.Column(c).Gap(6).Children(func() {
+				gui.Text(c, "OAuth 授权已失效，重新授权后恢复同步。").FontSize(12).TextColor(t.Danger)
+				components.TextBox(c, &s.reauthSecret, components.TextBoxOptions{}).
+					FillWidth().Placeholder("client_secret（如需）")
+				if components.Button(c, "重新授权", components.ButtonPrimary).Clicked() {
+					s.reauthorize(v.Account.ID)
+				}
+			})
+		}
+		if s.pendingDelete == v.Account.ID {
+			gui.Column(c).Gap(6).Children(func() {
+				gui.Text(c, "删除将一并清除本地缓存与凭据，确认删除？").FontSize(12).TextColor(t.Danger)
+				gui.Row(c).Gap(6).Children(func() {
+					if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
+						_ = s.app.Mailbox.DeleteAccount(context.Background(), v.Account.ID)
+						s.pendingDelete = 0
+						s.manageSelected = 0
+						s.viewAccountID = 0
+						s.refresh()
+					}
+					if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
+						s.pendingDelete = 0
+					}
+				})
+			})
+		} else if iconButton(c, iconTrash, "删除账号", components.ButtonOutline).Clicked() {
+			s.pendingDelete = v.Account.ID
+		}
+	})
+}
+
+// openEditAccount prefills the account form for editing; saving goes
+// through UpdateAccount (which re-tests the connection).
+func (s *uiState) openEditAccount(v mailbox.AccountView) {
+	set := v.Account.Settings
+	s.editingID = v.Account.ID
+	s.accountModal = false
+	for _, p := range s.app.Mailbox.Presets() {
+		if p.Kind == set.ProviderKind {
+			s.presetName = p.Name
+			s.appliedPreset = p.Name
+			break
+		}
+	}
+	s.email = set.Email
+	s.displayName = set.DisplayName
+	s.secret = ""
+	s.showSecret = false
+	s.imapHost, s.imapPort, s.imapSecurity = set.IMAPHost, strconv.Itoa(set.IMAPPort), set.IMAPSecurity
+	s.smtpHost, s.smtpPort, s.smtpSecurity = set.SMTPHost, strconv.Itoa(set.SMTPPort), set.SMTPSecurity
+	s.authKind = set.AuthKind
+	s.formErr, s.formOK, s.formFolders = "", "", nil
+	s.showForm = true
+}
 func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 	t := c.Theme()
 	selected := false
@@ -883,7 +1097,11 @@ func (s *uiState) folderRow(c *gui.Context, f mailbox.Folder, narrow bool) {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
-		gui.Text(c, folderIcon(f))
+		iconColor := t.TextMuted
+		if selected {
+			iconColor = t.Accent
+		}
+		icon(c, folderIcon(f), 16, iconColor)
 		if !narrow {
 			label := gui.Text(c, folderLabel(f, s.viewAccountID == 0)).Grow(1).SingleLine()
 			if selected {
@@ -918,12 +1136,8 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 			title = folderLabel(f, false)
 		}
 	}
-	col := gui.Column(c).FillHeight().Background(t.Surface)
-	if narrow {
-		col.Grow(1)
-	} else {
-		col.Width(330)
-	}
+	// Width comes from the Split divider (wide) or grows (narrow).
+	col := gui.Column(c).FillHeight().FillWidth().Background(t.Surface)
 	col.Children(func() {
 		if s.searchApplied != "" {
 			title = "搜索：" + s.searchApplied
@@ -950,7 +1164,7 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 			gui.Text(c, countLabel).
 				FontSize(11).TextColor(t.TextMuted)
 			gui.Spacer(c)
-			if !s.showOutbox && !s.showPending && s.pendingDelete == 0 {
+			if !s.showOutbox && !s.showPending {
 				multiLabel := "多选"
 				if s.multiSelect {
 					multiLabel = "退出多选"
@@ -966,10 +1180,6 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		}
 		if s.searchApplied != "" {
 			s.searchFilters(c)
-		}
-		if s.pendingDelete != 0 {
-			s.accountManagement(c)
-			return
 		}
 		if s.showOutbox {
 			s.outboxPane(c)
@@ -1050,7 +1260,7 @@ func (s *uiState) searchFilters(c *gui.Context) {
 	gui.Row(c).FillWidth().Padding(0, 16, 8, 16).Gap(6).AlignItems(gui.Center).Children(func() {
 		attachLabel := "全部"
 		if s.filterAttach {
-			attachLabel = "有附件 ✓"
+			attachLabel = "有附件（已选）"
 		}
 		if components.Button(c, attachLabel, components.ButtonSecondary).Clicked() {
 			s.filterAttach = !s.filterAttach
@@ -1090,11 +1300,12 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 	}
 	row.Children(func() {
 		if s.multiSelect {
-			box := "☐"
 			if s.checked[m.ID] {
-				box = "☑"
+				gui.Box(c).Size(17, 17).Radius(4).Center().Background(t.Accent).
+					Children(func() { icon(c, iconCheck, 12, t.AccentText) })
+			} else {
+				gui.Box(c).Size(17, 17).Radius(4).Border(1, t.Border)
 			}
-			gui.Text(c, box).FontSize(15)
 		}
 		// Account color bar in the unified view; slot kept otherwise so
 		// rows do not shift between views.
@@ -1126,16 +1337,18 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 			if subject == "" {
 				subject = "（无主题）"
 			}
-			if m.Message.Flagged {
-				subject = "★ " + subject
-			}
-			if m.Message.HasAttachments {
-				subject += " 📎"
-			}
-			subj := gui.Text(c, subject).SingleLine()
-			if m.Message.Seen {
-				subj.TextColor(t.TextMuted)
-			}
+			gui.Row(c).FillWidth().Gap(5).AlignItems(gui.Center).Children(func() {
+				if m.Message.Flagged {
+					icon(c, iconStarFill, 13, t.Accent)
+				}
+				subj := gui.Text(c, subject).Grow(1).SingleLine()
+				if m.Message.Seen {
+					subj.TextColor(t.TextMuted)
+				}
+				if m.Message.HasAttachments {
+					icon(c, iconClip, 13, t.TextMuted)
+				}
+			})
 			snippet := m.Message.Snippet
 			if s.viewAccountID == 0 || s.searchApplied != "" {
 				if _, domain, ok := strings.Cut(m.AccountEmail, "@"); ok {
@@ -1156,57 +1369,6 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 			s.detailOpen = true
 		}
 	}
-}
-
-// accountManagement lists accounts with two-step delete.
-func (s *uiState) accountManagement(c *gui.Context) {
-	t := c.Theme()
-	gui.Column(c).FillWidth().Padding(8, 16).Gap(10).Children(func() {
-		gui.Text(c, "账号管理").Bold()
-		for _, v := range s.accounts {
-			v := v
-			gui.Row(c).FillWidth().Gap(9).AlignItems(gui.Center).Children(func() {
-				avatar(c, strings.ToUpper(v.Account.Settings.Email[:1]), v.Color, 28)
-				gui.Column(c).Grow(1).Gap(0).Children(func() {
-					gui.Text(c, v.Account.Settings.Email).SingleLine()
-					gui.Text(c, "凭据 "+v.Account.SecretMask).FontSize(11).
-						TextColor(t.TextMuted).SingleLine()
-				})
-				if v.Status.NeedsReauth {
-					components.TextBox(c, &s.reauthSecret, components.TextBoxOptions{}).
-						Width(180).Placeholder("client_secret（如需）")
-					if components.Button(c, "重新授权", components.ButtonPrimary).Clicked() {
-						s.reauthorize(v.Account.ID)
-					}
-				}
-				enableLabel := "停用同步"
-				if !v.Account.Enabled {
-					enableLabel = "启用同步"
-				}
-				if components.Button(c, enableLabel, components.ButtonSecondary).Clicked() {
-					s.toggleAccountEnabled(v)
-				}
-				if s.pendingDelete == v.Account.ID {
-					if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
-						_ = s.app.Mailbox.DeleteAccount(context.Background(), v.Account.ID)
-						s.pendingDelete = 0
-						s.viewAccountID = 0
-						s.refresh()
-					}
-					if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
-						s.pendingDelete = -1
-					}
-				} else if components.Button(c, "删除", components.ButtonOutline).Clicked() {
-					s.pendingDelete = v.Account.ID
-					s.note = "删除将一并清除本地缓存与凭据"
-				}
-			})
-		}
-		if components.Button(c, "返回邮件", components.ButtonSecondary).Clicked() {
-			s.pendingDelete = 0
-			s.refresh()
-		}
-	})
 }
 
 // toggleAccountEnabled flips an account's enabled flag through
@@ -1249,7 +1411,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 		gui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			gui.Column(c).FillWidth().Padding(20, 24).Gap(12).Children(func() {
 				if narrow {
-					if components.Button(c, "← 返回列表", components.ButtonSecondary).Clicked() {
+					if iconButton(c, iconBack, "返回列表", components.ButtonSecondary).Clicked() {
 						s.detailOpen = false
 					}
 				}
@@ -1258,7 +1420,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 					subject = "（无主题）"
 				}
 				gui.Text(c, subject).FontSize(19).Bold()
-				gui.Row(c).FillWidth().Gap(10).AlignItems(gui.Center).Children(func() {
+				gui.Row(c).FillWidth().Gap(10).AlignItems(gui.Center).Wrap().Children(func() {
 					color := "#8a6d3b"
 					if v := s.accountView(m.AccountID); v != nil {
 						color = v.Color
@@ -1281,13 +1443,13 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 							time.UnixMilli(m.Message.DateUnixMilli).Format("2006-01-02 15:04"),
 							m.AccountEmail)).FontSize(12).TextColor(t.TextMuted).SingleLine()
 					})
-					if components.Button(c, "↩ 回复", components.ButtonSecondary).Clicked() {
+					if iconButton(c, iconReply, "回复", components.ButtonSecondary).Clicked() {
 						s.openReply(m, false)
 					}
-					if components.Button(c, "全部回复", components.ButtonSecondary).Clicked() {
+					if iconButton(c, iconReplyAll, "全部回复", components.ButtonSecondary).Clicked() {
 						s.openReply(m, true)
 					}
-					if components.Button(c, "↪ 转发", components.ButtonSecondary).Clicked() {
+					if iconButton(c, iconForward, "转发", components.ButtonSecondary).Clicked() {
 						s.openForward(m)
 					}
 				})
@@ -1296,10 +1458,11 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 					gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
 						Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).
 						Children(func() {
-							label := "🛡 已拦截远程图片（防追踪像素）"
+							label := "已拦截远程图片（防追踪像素）"
 							if m.Message.ImagesAllowed {
 								label = "已放行远程图片（文本视图不加载图片）"
 							}
+							icon(c, iconShield, 15, t.Accent)
 							gui.Text(c, label).FontSize(12).Grow(1)
 							btn := "显示图片"
 							if m.Message.ImagesAllowed {
@@ -1321,7 +1484,7 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 				case strings.TrimSpace(body) == "":
 					body = "（无正文）"
 				}
-				gui.Text(c, body)
+				gui.Text(c, body).FillWidth()
 				if len(m.Message.Links) > 0 {
 					gui.Column(c).FillWidth().Gap(4).Children(func() {
 						gui.Text(c, "链接（真实域名）").FontSize(12).Bold()
@@ -1330,8 +1493,10 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 							if link.Text != "" && link.Text != link.URL {
 								label = link.Text + " → " + link.Domain
 							}
-							gui.Text(c, "🔗 "+label).FontSize(12).
-								TextColor(t.TextMuted).SingleLine()
+							gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
+								icon(c, iconLink, 13, t.TextMuted)
+								gui.Text(c, label).FontSize(12).TextColor(t.TextMuted).Grow(1)
+							})
 						}
 					})
 				}
@@ -1355,12 +1520,13 @@ func (s *uiState) attachmentCard(c *gui.Context, att mailbox.Attachment) {
 	gui.Column(c).Key(fmt.Sprintf("att-%d", att.ID)).FillWidth().Padding(9, 12).
 		Radius(10).Gap(6).Background(t.Background).Border(1, t.Border).Children(func() {
 		gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
+			icon(c, iconFile, 18, t.TextMuted)
 			gui.Column(c).Grow(1).Gap(0).Children(func() {
 				name := att.Meta.Filename
 				if name == "" {
 					name = "（未命名附件）"
 				}
-				gui.Text(c, "📄 "+name).FontSize(12).Bold().SingleLine()
+				gui.Text(c, name).FontSize(12).Bold().SingleLine()
 				gui.Text(c, fmt.Sprintf("%s · %s", fmtSize(att.Meta.Size), att.Meta.MimeType)).
 					FontSize(11).TextColor(t.TextMuted).SingleLine()
 			})
@@ -1376,7 +1542,7 @@ func (s *uiState) attachmentCard(c *gui.Context, att mailbox.Attachment) {
 		})
 		if att.Downloaded() && strings.HasPrefix(att.Meta.MimeType, "image/") {
 			if bitmap := s.previewBitmap(att); bitmap != nil {
-				gui.Image(c, bitmap).Width(320)
+				gui.Image(c, bitmap).MaxWidth(320).FillWidth()
 			}
 		}
 	})
@@ -1540,8 +1706,22 @@ func (s *uiState) saveAccount() {
 		return
 	}
 	s.busy, s.formErr, s.formOK = true, "", ""
+	editingID := s.editingID
 	s.runAsync(func() {
-		account, result, err := s.app.Mailbox.AddAccount(context.Background(), input)
+		var account mailbox.Account
+		var result mailbox.TestResult
+		var err error
+		if editingID != 0 {
+			// Editing re-tests the connection inside UpdateAccount;
+			// an empty secret keeps the stored credential.
+			enabled := true
+			if v := s.accountView(editingID); v != nil {
+				enabled = v.Account.Enabled
+			}
+			account, err = s.app.Mailbox.UpdateAccount(context.Background(), editingID, input, enabled)
+		} else {
+			account, result, err = s.app.Mailbox.AddAccount(context.Background(), input)
+		}
 		apply := func() {
 			s.busy = false
 			if err != nil {
@@ -1551,6 +1731,7 @@ func (s *uiState) saveAccount() {
 			s.formFolders = result.Folders
 			s.formOK = "账号已保存"
 			s.secret = ""
+			s.editingID = 0
 			s.showForm = false
 			s.viewAccountID = account.ID
 			s.refresh()
@@ -1570,9 +1751,14 @@ func (s *uiState) accountForm(c *gui.Context) {
 	gui.Column(c).FillWidth().Padding(14).Radius(8).Gap(10).
 		Background(t.Surface).Children(func() {
 		gui.Row(c).FillWidth().AlignItems(gui.Center).Children(func() {
-			gui.Text(c, "添加账号").FontSize(15).Bold().Grow(1)
+			formTitle := "添加账号"
+			if s.editingID != 0 {
+				formTitle = "编辑账号"
+			}
+			gui.Text(c, formTitle).FontSize(15).Bold().Grow(1)
 			if components.Button(c, "收起", components.ButtonSecondary).Clicked() {
 				s.showForm = false
+				s.editingID = 0
 				s.showSecret = false
 			}
 		})
@@ -1730,7 +1916,7 @@ func securityPicker(c *gui.Context, value *mail.Security) {
 			label := option.label
 			style := components.ButtonSecondary
 			if *value == option.mode {
-				label = "✓ " + label
+				label = label + "（已选）"
 				style = components.ButtonPrimary
 			}
 			if components.Button(c, label, style).Clicked() {
