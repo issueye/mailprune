@@ -135,7 +135,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	if s.syncer == nil {
 		return fmt.Errorf("同步引擎未配置")
 	}
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return err
 	}
@@ -453,7 +453,7 @@ func (s *Service) worker(ctx context.Context, accountID int64, state *workerStat
 			}
 			continue
 		}
-		account, err = s.store.GetAccount(accountID)
+		account, err = s.getConnAccount(accountID)
 		if err != nil || !account.Enabled {
 			return
 		}

@@ -19,7 +19,7 @@ UI 只调 mailbox service，不直接碰 store 与协议库；视图类型由
 与 AdaPrune 的差异：邮箱没有数据面转发，核心是同步引擎（P1 起），
 不是协议转换。失败语义沿用同一价值观：不谎报同步、投递不确定不自动重发（见 §5）。
 
-## 2. 数据模型（schema v9，迁移只追加不改旧）
+## 2. 数据模型（schema v11，迁移只追加不改旧）
 
 ```
 accounts       账号与加密凭据（密码/refresh token/client_secret 分列加密，
@@ -37,7 +37,15 @@ outbox         发件箱队列（状态机含 uncertain、退避、草稿版本�
 pending_ops    离线操作队列（FIFO、退避、attempts、移动 copy_done 幂等标记、
                header Message-ID）
 messages_fts   FTS5 全文索引
+app_settings   应用级键值（全局代理配置 JSON，代理密码 secretbox 加密）
 ```
+
+账号代理列（v11）：`proxy_mode` ∈ `inherit | direct | custom`（默认
+inherit），custom 时 `proxy_kind` ∈ `socks5 | http` + host/port/username，
+密码独立列 secretbox 加密、出参只给掩码。连接前 mailbox 把
+mode 解析为生效代理（inherit → 全局，direct → 无，custom → 账号自有，
+密码此时才解密注入 Settings），provider 只认生效代理、不感知全局/覆盖
+语义；生效代理为空即直连（默认行为不变）。
 
 `security` ∈ `tls | starttls`；`auth_kind` ∈ `password | app_password |
 oauth2`。凭据 AES-256-GCM 加密落库（secretbox），出参恒掩码。列表/搜索
@@ -49,6 +57,9 @@ UIDValidity 变化整夹重同步且清旧正文/附件，避免错位。
 保存账号前必须先测：IMAP TLS 登录 + LIST 文件夹（特殊文件夹按
 SPECIAL-USE 属性优先、名称兜底映射为 inbox/sent/drafts/trash/junk/archive），
 SMTP TLS + AUTH 校验。任一失败不保存，错误原样呈现给用户（不含凭据）。
+配置了代理时连接测试同样经代理；另有独立的代理连通测试（经代理隧道
+连目标 IMAP 端口、TLS 校验后读 greeting），失败明示代理侧原因，
+绝不回退直连重试。
 
 ## 4. 同步引擎
 

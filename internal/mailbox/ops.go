@@ -206,7 +206,7 @@ func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error 
 		return err
 	}
 	defer s.notifyStateChanged(accountID)
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return err
 	}

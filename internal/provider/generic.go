@@ -149,22 +149,30 @@ type session struct {
 	stop   chan struct{}
 }
 
-func (g *Generic) dial(ctx context.Context, host string, port int, security mail.Security) (*session, error) {
-	return g.dialBounded(ctx, host, port, security, true)
+func (g *Generic) dial(ctx context.Context, settings mail.Settings, host string, port int, security mail.Security) (*session, error) {
+	return g.dialBounded(ctx, settings, host, port, security, true)
 }
 
 // dialBounded with bounded=false leaves the session open-ended (IDLE
-// watch): only the caller's context ends it.
-func (g *Generic) dialBounded(ctx context.Context, host string, port int, security mail.Security, bounded bool) (*session, error) {
+// watch): only the caller's context ends it. When settings carries
+// an effective proxy the connection tunnels through it — failure is
+// final, never a silent direct retry (see proxy.go).
+func (g *Generic) dialBounded(ctx context.Context, settings mail.Settings, host string, port int, security mail.Security, bounded bool) (*session, error) {
 	var cancel context.CancelFunc
 	if bounded {
 		ctx, cancel = context.WithTimeout(ctx, g.timeout())
 	} else {
 		ctx, cancel = context.WithCancel(ctx)
 	}
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	var err error
+	if settings.Proxy.Enabled() {
+		conn, err = dialThroughProxy(ctx, settings.Proxy, host, port)
+	} else {
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		dialer := &net.Dialer{}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		cancel()
 		return nil, err
@@ -219,7 +227,7 @@ func (g *Generic) dialIMAP(ctx context.Context, settings mail.Settings, secret s
 }
 
 func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, secret string, unilateral *imapclient.UnilateralDataHandler, bounded bool) (*imapclient.Client, *session, error) {
-	s, err := g.dialBounded(ctx, settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity, bounded)
+	s, err := g.dialBounded(ctx, settings, settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity, bounded)
 	if err != nil {
 		return nil, nil, fmt.Errorf("IMAP 连接失败（%w）: %v", ErrConnection, err)
 	}

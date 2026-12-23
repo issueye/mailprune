@@ -74,7 +74,7 @@ func IsConnectionSend(err error) bool {
 // dialSMTP connects, upgrades and authenticates, reusing the same AUTH
 // negotiation as the connection test.
 func (g *Generic) dialSMTP(ctx context.Context, settings mail.Settings, secret string) (*smtp.Client, *session, error) {
-	s, err := g.dial(ctx, settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity)
+	s, err := g.dial(ctx, settings, settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity)
 	if err != nil {
 		return nil, nil, fmt.Errorf("SMTP 连接失败（%w）: %v", ErrConnection, err)
 	}

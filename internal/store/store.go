@@ -56,6 +56,9 @@ type Account struct {
 	// decrypt with the current key (see ErrDecrypt); the UI shows
 	// it instead of a mask so the mismatch is never silent.
 	DecryptFailed bool
+	// ProxyPasswordMask masks the custom proxy password (Settings
+	// never carries it in reads); empty when none is stored.
+	ProxyPasswordMask string
 }
 
 // Open opens (creating if needed) the SQLite file at path.
@@ -324,6 +327,23 @@ var migrations = []string{
 	// stored before HTML capture refetch progressively and on open
 	// (old text stays readable until replaced).
 	`ALTER TABLE message_bodies ADD COLUMN text_html TEXT NOT NULL DEFAULT ''`,
+	// v11: network proxy (P17). Per-account proxy_mode
+	// (inherit/direct/custom, default inherit so existing accounts
+	// follow the global setting — which itself defaults to direct,
+	// so nothing changes until the user configures a proxy). The
+	// custom proxy password is secretbox-encrypted like every
+	// credential. app_settings holds the global proxy as JSON with
+	// its password likewise encrypted.
+	`ALTER TABLE accounts ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'inherit';
+	ALTER TABLE accounts ADD COLUMN proxy_kind TEXT NOT NULL DEFAULT '';
+	ALTER TABLE accounts ADD COLUMN proxy_host TEXT NOT NULL DEFAULT '';
+	ALTER TABLE accounts ADD COLUMN proxy_port INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE accounts ADD COLUMN proxy_username TEXT NOT NULL DEFAULT '';
+	ALTER TABLE accounts ADD COLUMN proxy_password_encrypted TEXT NOT NULL DEFAULT '';
+	CREATE TABLE IF NOT EXISTS app_settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL DEFAULT ''
+	)`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -427,17 +447,21 @@ func (s *Store) Close() {
 const accountColumns = `id, email, display_name, provider_kind,
 	imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security,
 	auth_kind, secret_encrypted, enabled, created_at, updated_at, oauth_client_id,
-	oauth_refresh_encrypted, oauth_client_secret_encrypted`
+	oauth_refresh_encrypted, oauth_client_secret_encrypted,
+	proxy_mode, proxy_kind, proxy_host, proxy_port, proxy_username,
+	proxy_password_encrypted`
 
 func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Account, error) {
 	var a Account
-	var encrypted, oauthRefresh, oauthClientSecret string
+	var encrypted, oauthRefresh, oauthClientSecret, proxyPassword string
 	var enabled int
 	err := row.Scan(&a.ID, &a.Settings.Email, &a.Settings.DisplayName, &a.Settings.ProviderKind,
 		&a.Settings.IMAPHost, &a.Settings.IMAPPort, &a.Settings.IMAPSecurity,
 		&a.Settings.SMTPHost, &a.Settings.SMTPPort, &a.Settings.SMTPSecurity,
 		&a.Settings.AuthKind, &encrypted, &enabled, &a.CreatedAt, &a.UpdatedAt,
-		&a.Settings.OAuthClientID, &oauthRefresh, &oauthClientSecret)
+		&a.Settings.OAuthClientID, &oauthRefresh, &oauthClientSecret,
+		&a.Settings.ProxyMode, &a.Settings.Proxy.Kind, &a.Settings.Proxy.Host,
+		&a.Settings.Proxy.Port, &a.Settings.Proxy.Username, &proxyPassword)
 	if err != nil {
 		return Account{}, err
 	}
@@ -460,6 +484,20 @@ func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Accou
 					a.SecretMask = "解密失败"
 				}
 			}
+		}
+	}
+	if a.Settings.ProxyMode == "" {
+		a.Settings.ProxyMode = mail.ProxyInherit
+	}
+	// The custom proxy password never leaves in Settings; only its
+	// mask does, and a key mismatch shows like any credential.
+	a.Settings.Proxy.Password = ""
+	if box != nil && proxyPassword != "" {
+		if plain, err := box.Decrypt(proxyPassword); err == nil {
+			a.ProxyPasswordMask = secretbox.Mask(plain)
+		} else {
+			a.DecryptFailed = true
+			a.ProxyPasswordMask = "解密失败"
 		}
 	}
 	if a.Settings.AuthKind == mail.AuthOAuth2 && a.SecretMask == "" {
@@ -496,16 +534,24 @@ func (s *Store) CreateAccount(settings mail.Settings, secret string) (Account, e
 	if err != nil {
 		return Account{}, err
 	}
+	proxyMode, proxy := proxyFields(settings)
+	proxyPassword, err := s.encryptProxyPassword(proxy.Password)
+	if err != nil {
+		return Account{}, err
+	}
 	now := time.Now().UnixMilli()
 	res, err := s.db.Exec(`INSERT INTO accounts
 		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
 		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
-		 created_at, updated_at, oauth_client_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+		 created_at, updated_at, oauth_client_id,
+		 proxy_mode, proxy_kind, proxy_host, proxy_port, proxy_username,
+		 proxy_password_encrypted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		settings.Email, settings.DisplayName, settings.ProviderKind,
 		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
 		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-		settings.AuthKind, encrypted, now, now, settings.OAuthClientID)
+		settings.AuthKind, encrypted, now, now, settings.OAuthClientID,
+		proxyMode, proxy.Kind, proxy.Host, proxy.Port, proxy.Username, proxyPassword)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)
@@ -570,10 +616,27 @@ func (s *Store) updateAccount(id int64, settings mail.Settings, secret, clientSe
 	} else {
 		oauthClause = ", oauth_client_id='', oauth_refresh_encrypted='', oauth_client_secret_encrypted=''"
 	}
+	// Proxy: mode + endpoint always rewritten; an empty typed
+	// password keeps the stored one in custom mode, and leaving
+	// custom mode clears endpoint and password together.
+	proxyMode, proxy := proxyFields(settings)
+	proxyClause := ", proxy_mode=?, proxy_kind=?, proxy_host=?, proxy_port=?, proxy_username=?"
+	args = append(args, proxyMode, proxy.Kind, proxy.Host, proxy.Port, proxy.Username)
+	switch {
+	case proxyMode != mail.ProxyCustom:
+		proxyClause += ", proxy_password_encrypted=''"
+	case proxy.Password != "":
+		encrypted, err := s.box.Encrypt(proxy.Password)
+		if err != nil {
+			return Account{}, err
+		}
+		proxyClause += ", proxy_password_encrypted=?"
+		args = append(args, encrypted)
+	}
 	args = append(args, boolToInt(enabled), now, id)
 	_, err := s.db.Exec(`UPDATE accounts SET email=?, display_name=?, provider_kind=?,
 		imap_host=?, imap_port=?, imap_security=?, smtp_host=?, smtp_port=?,
-		smtp_security=?, auth_kind=?`+secretClause+oauthClause+`,
+		smtp_security=?, auth_kind=?`+secretClause+oauthClause+proxyClause+`,
 		enabled=?, updated_at=? WHERE id=?`, args...)
 	if err != nil {
 		return Account{}, fmt.Errorf("store: update account: %w", err)
@@ -671,17 +734,25 @@ func (s *Store) CreateOAuthAccount(settings mail.Settings, refreshToken, clientS
 			return Account{}, err
 		}
 	}
+	proxyMode, proxy := proxyFields(settings)
+	proxyPassword, err := s.encryptProxyPassword(proxy.Password)
+	if err != nil {
+		return Account{}, err
+	}
 	now := time.Now().UnixMilli()
 	res, err := s.db.Exec(`INSERT INTO accounts
 		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
 		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
 		 created_at, updated_at, oauth_client_id, oauth_refresh_encrypted,
-		 oauth_client_secret_encrypted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?)`,
+		 oauth_client_secret_encrypted,
+		 proxy_mode, proxy_kind, proxy_host, proxy_port, proxy_username,
+		 proxy_password_encrypted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		settings.Email, settings.DisplayName, settings.ProviderKind,
 		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
 		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-		settings.AuthKind, now, now, settings.OAuthClientID, encrypted, secretEncrypted)
+		settings.AuthKind, now, now, settings.OAuthClientID, encrypted, secretEncrypted,
+		proxyMode, proxy.Kind, proxy.Host, proxy.Port, proxy.Username, proxyPassword)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)

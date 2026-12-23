@@ -140,7 +140,11 @@ func (s *Service) refreshToken(ctx context.Context, account store.Account) (stri
 		s.markNeedsReauth(accountID)
 		return "", fmt.Errorf("%w（%v）", ErrNeedsReauth, err)
 	}
-	tokens, err := s.oauthFlow().Refresh(ctx, account.Settings.ProviderKind,
+	connSettings, err := s.resolveProxy(account.Settings, accountID)
+	if err != nil {
+		return "", err
+	}
+	tokens, err := s.oauthFlowFor(connSettings.Proxy).Refresh(ctx, account.Settings.ProviderKind,
 		provider.OAuthCredentials{
 			ClientID:     account.Settings.OAuthClientID,
 			ClientSecret: clientSecret,
@@ -213,6 +217,15 @@ func (s *Service) oauthFlow() *provider.OAuthFlow {
 	return &provider.OAuthFlow{}
 }
 
+// oauthFlowFor returns the flow with the account's effective proxy
+// applied to token requests. The shared/injected flow is copied,
+// never mutated, so concurrent accounts keep their own routing.
+func (s *Service) oauthFlowFor(proxy mail.Proxy) *provider.OAuthFlow {
+	flow := *s.oauthFlow()
+	flow.Proxy = proxy
+	return &flow
+}
+
 // OAuthSupported reports whether a preset kind offers OAuth login, for
 // the add-account form.
 func (s *Service) OAuthSupported(kind string) bool {
@@ -256,7 +269,11 @@ func (s *Service) AddOAuthAccount(ctx context.Context, input AccountInput, clien
 		ClientID:     normalized.Settings.OAuthClientID,
 		ClientSecret: normalized.OAuthClientSecret,
 	}
-	tokens, err := s.oauthFlow().Authorize(ctx, normalized.Settings.ProviderKind,
+	connSettings, err := s.resolveProxy(normalized.Settings, 0)
+	if err != nil {
+		return store.Account{}, TestResult{}, err
+	}
+	tokens, err := s.oauthFlowFor(connSettings.Proxy).Authorize(ctx, normalized.Settings.ProviderKind,
 		creds, normalized.Settings.Email)
 	if err != nil {
 		return store.Account{}, TestResult{}, err
@@ -265,11 +282,11 @@ func (s *Service) AddOAuthAccount(ctx context.Context, input AccountInput, clien
 		return store.Account{}, TestResult{},
 			fmt.Errorf("OAuth 未返回 refresh token，请确认应用已启用离线访问后重试")
 	}
-	folders, err := s.tester.TestIMAP(ctx, normalized.Settings, tokens.AccessToken)
+	folders, err := s.tester.TestIMAP(ctx, connSettings, tokens.AccessToken)
 	if err != nil {
 		return store.Account{}, TestResult{}, err
 	}
-	if err := s.tester.TestSMTP(ctx, normalized.Settings, tokens.AccessToken); err != nil {
+	if err := s.tester.TestSMTP(ctx, connSettings, tokens.AccessToken); err != nil {
 		return store.Account{}, TestResult{}, err
 	}
 	account, err := s.store.CreateOAuthAccount(normalized.Settings,
@@ -288,7 +305,7 @@ func (s *Service) AddOAuthAccount(ctx context.Context, input AccountInput, clien
 // Empty clientID/clientSecret keep the stored ones (the secret must
 // be supplied once for accounts created before it was collected).
 func (s *Service) ReauthorizeOAuth(ctx context.Context, accountID int64, clientID, clientSecret string) error {
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return err
 	}
@@ -309,7 +326,7 @@ func (s *Service) ReauthorizeOAuth(ctx context.Context, accountID int64, clientI
 		ClientID:     strings.TrimSpace(clientID),
 		ClientSecret: strings.TrimSpace(clientSecret),
 	}
-	tokens, err := s.oauthFlow().Authorize(ctx, account.Settings.ProviderKind,
+	tokens, err := s.oauthFlowFor(account.Settings.Proxy).Authorize(ctx, account.Settings.ProviderKind,
 		creds, account.Settings.Email)
 	if err != nil {
 		return err

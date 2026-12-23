@@ -72,8 +72,8 @@ func TestMigrateV6ToV7DataSafety(t *testing.T) {
 		t.Fatalf("Open v6 db: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if version, _ := st.SchemaVersion(); version != 10 {
-		t.Fatalf("version = %d, want 10", version)
+	if version, _ := st.SchemaVersion(); version != 11 {
+		t.Fatalf("version = %d, want 11", version)
 	}
 	// Body kept for reading but marked unfetched: refetch pending.
 	message, err := st.GetMessage(1)

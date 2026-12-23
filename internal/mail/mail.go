@@ -26,6 +26,39 @@ const (
 	AuthOAuth2 AuthKind = "oauth2"
 )
 
+// ProxyKind is the tunnel protocol of a network proxy.
+type ProxyKind string
+
+const (
+	ProxySOCKS5 ProxyKind = "socks5"
+	ProxyHTTP   ProxyKind = "http" // HTTP CONNECT tunnel
+)
+
+// ProxyMode is how an account picks its proxy: the global setting,
+// always direct, or its own custom proxy.
+type ProxyMode string
+
+const (
+	ProxyInherit ProxyMode = "inherit"
+	ProxyDirect  ProxyMode = "direct"
+	ProxyCustom  ProxyMode = "custom"
+)
+
+// Proxy is one proxy endpoint. Password is a credential: it is only
+// populated on the connection path (decrypted by the mailbox layer
+// right before dialing, or typed into a form); stored reads always
+// leave it empty and expose a mask instead. Never log a Proxy.
+type Proxy struct {
+	Kind     ProxyKind
+	Host     string
+	Port     int
+	Username string
+	Password string
+}
+
+// Enabled reports whether this proxy should be dialed through.
+func (p Proxy) Enabled() bool { return p.Kind != "" && p.Host != "" && p.Port != 0 }
+
 // Settings is one account's connection configuration, without the secret.
 type Settings struct {
 	Email        string
@@ -41,6 +74,14 @@ type Settings struct {
 	// OAuthClientID is the user-registered desktop app id (not a
 	// secret); only set when AuthKind is AuthOAuth2.
 	OAuthClientID string
+	// ProxyMode picks the account's proxy (inherit/direct/custom);
+	// empty means inherit. Proxy holds the custom proxy when the
+	// mode is custom. On the connection path the mailbox layer
+	// resolves the mode and rewrites Proxy to the effective proxy
+	// (zero value = direct), password included; the provider layer
+	// only ever dials through Settings.Proxy as given.
+	ProxyMode ProxyMode
+	Proxy     Proxy
 }
 
 // SpecialUse classifies a folder's role, provider-neutrally.

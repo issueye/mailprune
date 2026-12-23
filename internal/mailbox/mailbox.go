@@ -258,7 +258,65 @@ func normalize(input AccountInput) (AccountInput, error) {
 		input.Settings.OAuthClientID = ""
 		input.OAuthClientSecret = ""
 	}
+	if err := normalizeProxy(&input.Settings); err != nil {
+		return input, err
+	}
 	return input, nil
+}
+
+// normalizeProxy validates the per-account proxy choice. Only a
+// custom mode carries endpoint fields; inherit/direct clear them so
+// a stale endpoint never rides along.
+func normalizeProxy(settings *mail.Settings) error {
+	settings.ProxyMode = mail.ProxyMode(strings.ToLower(strings.TrimSpace(string(settings.ProxyMode))))
+	if settings.ProxyMode == "" {
+		settings.ProxyMode = mail.ProxyInherit
+	}
+	switch settings.ProxyMode {
+	case mail.ProxyInherit, mail.ProxyDirect:
+		settings.Proxy = mail.Proxy{}
+		return nil
+	case mail.ProxyCustom:
+	default:
+		return fmt.Errorf("未知代理模式 %q", settings.ProxyMode)
+	}
+	p, err := validateProxy(settings.Proxy)
+	if err != nil {
+		return err
+	}
+	settings.Proxy = p
+	return nil
+}
+
+// validateProxy checks one proxy endpoint (scheme/host/port and
+// credential shape) and returns it trimmed.
+func validateProxy(p mail.Proxy) (mail.Proxy, error) {
+	p.Kind = mail.ProxyKind(strings.ToLower(strings.TrimSpace(string(p.Kind))))
+	p.Host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p.Host)), ".")
+	p.Username = strings.TrimSpace(p.Username)
+	switch p.Kind {
+	case mail.ProxySOCKS5, mail.ProxyHTTP:
+	case "":
+		return p, fmt.Errorf("请选择代理类型（SOCKS5 或 HTTP CONNECT）")
+	default:
+		return p, fmt.Errorf("未知代理类型 %q（须为 socks5 或 http）", p.Kind)
+	}
+	if p.Host == "" {
+		return p, fmt.Errorf("请填写代理服务器地址")
+	}
+	if err := validateHost(p.Host); err != nil {
+		return p, fmt.Errorf("代理服务器地址不正确：%v（只填主机名或 IP，不要带 scheme）", err)
+	}
+	if p.Port < 1 || p.Port > 65535 {
+		return p, fmt.Errorf("代理端口须在 1–65535 之间")
+	}
+	if p.Password != "" && p.Username == "" {
+		return p, fmt.Errorf("填了代理密码时请同时填写代理用户名")
+	}
+	if p.Kind == mail.ProxySOCKS5 && (len(p.Username) > 255 || len(p.Password) > 255) {
+		return p, fmt.Errorf("代理用户名/密码过长（SOCKS5 上限 255 字节）")
+	}
+	return p, nil
 }
 
 // validateHost rejects schemes, paths, whitespace and host:port
@@ -290,11 +348,15 @@ func (s *Service) TestConnection(ctx context.Context, input AccountInput) (TestR
 	if input.Secret == "" {
 		return TestResult{}, fmt.Errorf("请填写密码或授权码")
 	}
-	folders, err := s.tester.TestIMAP(ctx, input.Settings, input.Secret)
+	connSettings, err := s.resolveProxy(input.Settings, 0)
 	if err != nil {
 		return TestResult{}, err
 	}
-	if err := s.tester.TestSMTP(ctx, input.Settings, input.Secret); err != nil {
+	folders, err := s.tester.TestIMAP(ctx, connSettings, input.Secret)
+	if err != nil {
+		return TestResult{}, err
+	}
+	if err := s.tester.TestSMTP(ctx, connSettings, input.Secret); err != nil {
 		return TestResult{}, err
 	}
 	return TestResult{Folders: folders}, nil
@@ -379,10 +441,14 @@ func (s *Service) UpdateAccount(ctx context.Context, id int64, input AccountInpu
 				return store.Account{}, err
 			}
 		}
-		if _, err := s.tester.TestIMAP(ctx, settings, secret); err != nil {
+		connSettings, err := s.resolveProxy(settings, id)
+		if err != nil {
 			return store.Account{}, err
 		}
-		if err := s.tester.TestSMTP(ctx, settings, secret); err != nil {
+		if _, err := s.tester.TestIMAP(ctx, connSettings, secret); err != nil {
+			return store.Account{}, err
+		}
+		if err := s.tester.TestSMTP(ctx, connSettings, secret); err != nil {
 			return store.Account{}, err
 		}
 	}

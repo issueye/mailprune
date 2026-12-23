@@ -132,7 +132,7 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	if err != nil {
 		return err
 	}
-	account, err := s.store.GetAccount(draft.AccountID)
+	account, err := s.getConnAccount(draft.AccountID)
 	if err != nil {
 		return err
 	}
@@ -230,7 +230,7 @@ func (s *Service) cleanDraftTombstones(ctx context.Context, accountID int64) {
 	if err != nil {
 		return
 	}
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return
 	}
@@ -292,7 +292,7 @@ func (s *Service) deleteRemoteDraft(ctx context.Context, draft store.Draft) {
 	sender, err := s.sender()
 	if err == nil {
 		var account store.Account
-		if account, err = s.store.GetAccount(draft.AccountID); err == nil {
+		if account, err = s.getConnAccount(draft.AccountID); err == nil {
 			var secret string
 			if secret, err = s.credential(ctx, draft.AccountID); err == nil {
 				err = sender.DeleteMessage(ctx, account.Settings, secret,
@@ -553,7 +553,7 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed,
 			err.Error(), next, item.SentAppended)
 	}
-	account, err := s.store.GetAccount(item.AccountID)
+	account, err := s.getConnAccount(item.AccountID)
 	if err != nil {
 		setupErr(fmt.Errorf("账号不存在"), false)
 		return

@@ -103,6 +103,9 @@ func (s *uiState) headerOverflow(c *gui.Context) {
 			v := s.closeToTray
 			_ = s.app.Cfg.Update(func(snap *config.Snapshot) { snap.CloseToTray = &v })
 		}
+		if m.Item("网络代理…").Chosen() {
+			s.openProxyModal()
+		}
 		if m.Item("账号管理").Chosen() {
 			s.accountModal = true
 		}

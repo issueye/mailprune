@@ -65,6 +65,24 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
   窗口内通知条；可开关，勿扰默认开（22:00–8:00，顶栏可开关）时段内
   只更新角标不弹窗。
 
+## 8. P17 网络代理
+
+- 拨号层统一收口：IMAP/SMTP（含 IDLE 长连接）与 OAuth token 请求
+  （http Transport 的 DialContext）共用同一代理拨号实现
+  （`internal/provider/proxy.go`，手写 SOCKS5 与 HTTP CONNECT，
+  不新增依赖）。Settings 只带 mailbox 已解析的生效代理。
+- SOCKS5：可选用户名/密码认证（RFC 1929），CONNECT 用域名型地址
+  （ATYP=3）让代理远程解析 DNS，IP 字面量才用 IP 型；HTTP CONNECT：
+  传 `host:port` 域名、可选 Proxy-Authorization Basic。目标域名
+  本机不解析。代理主机本身可为域名（本机解析代理地址是必要的）。
+- 隧道建立后 TLS 仍端到端（ServerName=目标主机、证书校验不可关闭），
+  STARTTLS 同样在隧道内升级。代理握手受同一操作超时预算约束。
+- 失败语义：代理连接/认证/隧道任一失败即连接失败并明示原因
+  （含代理地址与状态，不含密码），绝不回退直连；队列层按连接类
+  失败退避、不计重试次数，与离线语义一致。
+- 代理连通测试：经隧道连目标 IMAP 端口，隐式 TLS 先校验握手，
+  再读 greeting 一行作为等价验证；STARTTLS 读明文 greeting。
+
 ## 7. P7 真实服务器批
 
 - 同步按文件夹流式提交、信封分片（每夹每轮新邮件/老邮件回补各

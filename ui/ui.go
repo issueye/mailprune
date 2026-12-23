@@ -152,15 +152,27 @@ type uiState struct {
 	// reauthSecret is typed in account management when an OAuth
 	// account needs re-authorization with a client_secret.
 	reauthSecret string
-	notifyBanner string
-	formErr      string
-	formOK       string
-	formFolders  []mail.Folder
+	// Network proxy (P17): global modal + per-account form override.
+	proxyModal        bool
+	globalProxy       proxyForm
+	proxyTestHost     string
+	proxyTestPort     string
+	proxyTestSecurity mail.Security
+	proxyBusy         bool
+	proxyErr          string
+	proxyOK           string
+	proxyMode         mail.ProxyMode
+	accountProxy      proxyForm
+	notifyBanner      string
+	formErr           string
+	formOK            string
+	formFolders       []mail.Folder
 }
 
 func newUIState(a *app.App) *uiState {
 	s := &uiState{app: a, presetName: "Gmail", imapPort: "993", smtpPort: "465",
-		selectedSpec: mail.SpecialInbox, listLimit: pageSize, listWidth: defaultListWidth}
+		selectedSpec: mail.SpecialInbox, listLimit: pageSize, listWidth: defaultListWidth,
+		proxyMode: mail.ProxyInherit, proxyTestSecurity: mail.SecurityTLS}
 	if w := a.Cfg.Get().ListWidth; w > 0 {
 		s.listWidth = clampListWidth(float32(w))
 	}
@@ -639,6 +651,7 @@ func (s *uiState) view(c *gui.Context) {
 				}
 			})
 		}
+		s.proxyModalView(c, width)
 		if s.showForm {
 			gui.Scroll(c).Grow(1).FillWidth().Children(func() {
 				gui.Column(c).FillWidth().Padding(20).Children(func() {
@@ -991,6 +1004,8 @@ func (s *uiState) accountModalList(c *gui.Context, stacked bool) {
 				s.editingID = 0
 				s.showForm = true
 				s.showSecret = false
+				s.proxyMode = mail.ProxyInherit
+				s.accountProxy.load(mail.Proxy{}, "")
 			}
 		})
 		_ = t
@@ -1070,6 +1085,8 @@ func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
 			gui.Text(c, "服务器").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
 			gui.Text(c, fmt.Sprintf("IMAP %s:%d · SMTP %s:%d", set.IMAPHost, set.IMAPPort, set.SMTPHost, set.SMTPPort)).
 				FontSize(fontMeta).TextColor(t.TextMuted)
+			gui.Text(c, "代理").FontSize(fontMeta).Bold().TextColor(t.TextMuted)
+			gui.Text(c, proxySummary(set)).FontSize(fontMeta).TextColor(t.TextMuted)
 		})
 		gui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 			if iconButton(c, iconMail, "切换到该账号", components.ButtonGhost).Clicked() {
@@ -1143,6 +1160,11 @@ func (s *uiState) openEditAccount(v mailbox.AccountView) {
 	s.imapHost, s.imapPort, s.imapSecurity = set.IMAPHost, strconv.Itoa(set.IMAPPort), set.IMAPSecurity
 	s.smtpHost, s.smtpPort, s.smtpSecurity = set.SMTPHost, strconv.Itoa(set.SMTPPort), set.SMTPSecurity
 	s.authKind = set.AuthKind
+	s.proxyMode = set.ProxyMode
+	if s.proxyMode == "" {
+		s.proxyMode = mail.ProxyInherit
+	}
+	s.accountProxy.load(set.Proxy, v.Account.ProxyPasswordMask)
 	s.formErr, s.formOK, s.formFolders = "", "", nil
 	s.showForm = true
 }
@@ -1734,7 +1756,14 @@ func (s *uiState) input() (mailbox.AccountInput, error) {
 		ProviderKind: kind,
 		IMAPHost:     strings.TrimSpace(s.imapHost), IMAPPort: imapPort, IMAPSecurity: s.imapSecurity,
 		SMTPHost: strings.TrimSpace(s.smtpHost), SMTPPort: smtpPort, SMTPSecurity: s.smtpSecurity,
-		AuthKind: s.authKind,
+		AuthKind: s.authKind, ProxyMode: s.proxyMode,
+	}
+	if s.proxyMode == mail.ProxyCustom {
+		proxy, err := s.accountProxy.value()
+		if err != nil {
+			return mailbox.AccountInput{}, err
+		}
+		settings.Proxy = proxy
 	}
 	return mailbox.AccountInput{Settings: settings, Secret: s.secret}, nil
 }
@@ -1921,6 +1950,8 @@ func (s *uiState) accountForm(c *gui.Context) {
 				})
 			})
 		})
+
+		s.accountProxySection(c)
 
 		if kind, _ := s.preset(); s.app.Mailbox.OAuthSupported(kind) {
 			field(c, "OAuth client_id（自备，注册方法见 README）", func() {

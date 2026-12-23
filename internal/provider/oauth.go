@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,8 +16,11 @@ import (
 	"net/url"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/learningdog1/mailprune/internal/mail"
 )
 
 // OAuthConfig is one provider's OAuth2 endpoints and scopes. This is
@@ -122,6 +126,15 @@ type OAuthFlow struct {
 	// TokenTimeout bounds one token-endpoint request (exchange or
 	// refresh); a hung endpoint must not hang sync forever.
 	TokenTimeout time.Duration
+	// Proxy, when enabled, tunnels token requests through it (the
+	// mailbox layer resolves the account's effective proxy). The
+	// system-browser authorize page is not proxied — only the
+	// token exchange/refresh this flow performs itself.
+	Proxy mail.Proxy
+	// TLSConfig overrides token-request TLS (tests point RootCAs at
+	// a local CA); nil means system roots. Verification is never
+	// disabled by this package.
+	TLSConfig *tls.Config
 }
 
 func (f *OAuthFlow) config(kind string) (OAuthConfig, error) {
@@ -138,6 +151,31 @@ func (f *OAuthFlow) config(kind string) (OAuthConfig, error) {
 func (f *OAuthFlow) httpClient() *http.Client {
 	if f != nil && f.HTTPClient != nil {
 		return f.HTTPClient
+	}
+	if f != nil && f.Proxy.Enabled() {
+		p := f.Proxy
+		// Explicit proxy: tunnel every token request through it and
+		// ignore environment proxies — a proxy failure must surface,
+		// never fall back to a direct connection. TLS verification
+		// stays the transport default (system roots, ServerName
+		// from the token URL).
+		return &http.Client{Transport: &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, portText, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				port, err := strconv.Atoi(portText)
+				if err != nil {
+					return nil, err
+				}
+				return dialThroughProxy(ctx, p, host, port)
+			},
+			TLSClientConfig:       f.TLSConfig,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		}}
 	}
 	return http.DefaultClient
 }

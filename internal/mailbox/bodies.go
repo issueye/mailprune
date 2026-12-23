@@ -56,7 +56,7 @@ func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.Body
 	if err != nil {
 		return err
 	}
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return err
 	}
@@ -164,7 +164,7 @@ func (s *Service) backfillBatch(ctx context.Context, accountID int64, refs []sto
 // backfillBatchConnected fetches one batch over a single login.
 func (s *Service) backfillBatchConnected(ctx context.Context, accountID int64,
 	refs []store.BodyRef, batcher provider.BatchFetcher) (int, error) {
-	account, err := s.store.GetAccount(accountID)
+	account, err := s.getConnAccount(accountID)
 	if err != nil {
 		return 0, err
 	}
@@ -253,7 +253,7 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (s
 	if err != nil {
 		return store.Attachment{}, err
 	}
-	account, err := s.store.GetAccount(message.AccountID)
+	account, err := s.getConnAccount(message.AccountID)
 	if err != nil {
 		return store.Attachment{}, err
 	}
