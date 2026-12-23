@@ -87,13 +87,21 @@ type uiState struct {
 	pendingDelete int64
 
 	// Offline write-back (P4).
-	showPending      bool
-	pendingOps       []mailbox.PendingOp
-	multiSelect      bool
-	checked          map[int64]bool
-	confirmMsgDelete int64
-	moveTargets      []mailbox.Folder
-	moveTargetsFor   int64
+	showPending    bool
+	pendingOps     []mailbox.PendingOp
+	multiSelect    bool
+	checked        map[int64]bool
+	moveTargets    []mailbox.Folder
+	moveTargetsFor int64
+	// Delete confirmation modal (P19): every delete path (detail,
+	// bulk, context menu) lands here; deleteTrash counts how many
+	// of deleteIDs already sit in trash (permanent expunge).
+	deleteModal bool
+	deleteIDs   []int64
+	deleteTrash int
+	// Context-menu move submenu folder cache, per account.
+	ctxMoveFolders []mailbox.Folder
+	ctxMoveFor     int64
 
 	// Compose modal + drafts/outbox (P3, modal since P12).
 	// composeOpen is the editor session; composeModal is the gui.Modal
@@ -705,6 +713,7 @@ func (s *uiState) view(c *gui.Context) {
 		})
 		s.accountModalView(c, width)
 		s.composeModalView(c, width, height)
+		s.deleteModalView(c, width)
 		if s.note != "" {
 			gui.Text(c, s.note).FontSize(fontMeta).TextColor(t.TextMuted).Padding(6, 16)
 		}
@@ -1241,32 +1250,35 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		if s.showPending {
 			title = "待同步"
 		}
-		gui.Row(c).FillWidth().Padding(12, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
-			gui.Text(c, title).FontSize(fontTitle).Bold().SingleLine()
-			count := len(s.messages)
-			if s.showOutbox {
-				count = len(s.outbox)
-			}
-			if s.showPending {
-				count = len(s.pendingOps)
-			}
-			countLabel := fmt.Sprintf("%d 封", count)
-			if total := s.selectedFolderTotal(); total > count && !s.showOutbox && !s.showPending {
-				countLabel = fmt.Sprintf("已加载 %d / 共 %d 封", count, total)
-			}
-			gui.Text(c, countLabel).
-				FontSize(fontMeta).TextColor(t.TextMuted)
-			gui.Spacer(c)
-			if !s.showOutbox && !s.showPending {
-				multiLabel := "多选"
-				if s.multiSelect {
-					multiLabel = "退出多选"
+		// List header, two rows (P19): title on its own line so the
+		// count never squeezes it into truncation; the count is a
+		// muted meta line below, 多选 stays top-right.
+		count := len(s.messages)
+		if s.showOutbox {
+			count = len(s.outbox)
+		}
+		if s.showPending {
+			count = len(s.pendingOps)
+		}
+		countLabel := fmt.Sprintf("%d 封", count)
+		if total := s.selectedFolderTotal(); total > count && !s.showOutbox && !s.showPending {
+			countLabel = fmt.Sprintf("已加载 %d / 共 %d 封", count, total)
+		}
+		gui.Column(c).FillWidth().Padding(12, 16, 8, 16).Gap(2).Children(func() {
+			gui.Row(c).FillWidth().Gap(8).AlignItems(gui.Center).Children(func() {
+				gui.Text(c, title).FontSize(fontTitle).Bold().SingleLine().Grow(1)
+				if !s.showOutbox && !s.showPending {
+					multiLabel := "多选"
+					if s.multiSelect {
+						multiLabel = "退出多选"
+					}
+					if components.Button(c, multiLabel, components.ButtonGhost).Clicked() {
+						s.multiSelect = !s.multiSelect
+						s.checked = map[int64]bool{}
+					}
 				}
-				if components.Button(c, multiLabel, components.ButtonGhost).Clicked() {
-					s.multiSelect = !s.multiSelect
-					s.checked = map[int64]bool{}
-				}
-			}
+			})
+			gui.Text(c, countLabel).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 		})
 		if s.multiSelect && !s.showOutbox && !s.showPending {
 			s.bulkBar(c)
@@ -1457,6 +1469,10 @@ func (s *uiState) messageRow(c *gui.Context, m mailbox.Message) {
 			gui.Text(c, snippet).FontSize(fontMeta).TextColor(t.TextMuted).SingleLine()
 		})
 	})
+	// Right-click context menu (P19); opening it also selects the
+	// message (see messageContextMenu) so the detail pane follows,
+	// without opening the narrow-window detail overlay.
+	row.ContextMenu(func(menu *gui.Menu) { s.messageContextMenu(menu, m) })
 	if row.Clicked() {
 		if s.multiSelect {
 			if s.checked == nil {
