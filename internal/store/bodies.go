@@ -158,8 +158,12 @@ func (s *Store) SaveBody(messageID int64, body mail.BodyContent, attachments []m
 		time.Now().UnixMilli()); err != nil {
 		return fmt.Errorf("store: save body: %w", err)
 	}
-	if _, err := tx.Exec(`UPDATE messages SET snippet=? WHERE id=?`,
-		snippetOf(body.Text), messageID); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET snippet=?,
+		references_hdr=CASE WHEN ? != '' THEN ? ELSE references_hdr END,
+		cc_addrs=CASE WHEN cc_addrs='' THEN ? ELSE cc_addrs END
+		WHERE id=?`,
+		snippetOf(body.Text), body.References, body.References,
+		body.CcAddrs, messageID); err != nil {
 		return err
 	}
 	for _, meta := range attachments {

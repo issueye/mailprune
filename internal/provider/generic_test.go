@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/learningdog1/mailprune/internal/fakemail"
 	"github.com/learningdog1/mailprune/internal/mail"
 )
 
@@ -14,14 +15,14 @@ import (
 // implicit TLS login + LIST, SMTP STARTTLS with LOGIN-only AUTH (the
 // combination that used to fail), and SMTP implicit TLS with PLAIN.
 func TestConnectionAgainstFakeServers(t *testing.T) {
-	imapFake, imapTLS := newFakeIMAP(t, false)
-	imapFake.append("INBOX", "From: a@example.com\r\nSubject: hi\r\n\r\nbody\r\n")
-	ihost, iport := imapFake.hostPort()
+	imapFake, imapTLS := fakemail.NewIMAP(t, false)
+	imapFake.Append("INBOX", "From: a@example.com\r\nSubject: hi\r\n\r\nbody\r\n")
+	ihost, iport := imapFake.HostPort()
 
 	g := &Generic{Timeout: 5 * time.Second, TLSConfig: imapTLS}
 	folders, err := g.TestIMAP(context.Background(), mail.Settings{
-		Email: imapFake.user, IMAPHost: ihost, IMAPPort: iport, IMAPSecurity: mail.SecurityTLS,
-	}, imapFake.pass)
+		Email: imapFake.User, IMAPHost: ihost, IMAPPort: iport, IMAPSecurity: mail.SecurityTLS,
+	}, imapFake.Pass)
 	if err != nil {
 		t.Fatalf("TestIMAP: %v", err)
 	}
@@ -40,46 +41,46 @@ func TestConnectionAgainstFakeServers(t *testing.T) {
 
 	// Wrong password is refused, not saved over.
 	if _, err := g.TestIMAP(context.Background(), mail.Settings{
-		Email: imapFake.user, IMAPHost: ihost, IMAPPort: iport, IMAPSecurity: mail.SecurityTLS,
+		Email: imapFake.User, IMAPHost: ihost, IMAPPort: iport, IMAPSecurity: mail.SecurityTLS,
 	}, "wrong"); err == nil {
 		t.Fatal("TestIMAP with wrong password should fail")
 	}
 
 	// SMTP STARTTLS, server advertises LOGIN only.
-	smtpFake, smtpTLS := newFakeSMTP(t, true, "LOGIN")
-	shost, sport := smtpFake.hostPort()
+	smtpFake, smtpTLS := fakemail.NewSMTP(t, true, "LOGIN")
+	shost, sport := smtpFake.HostPort()
 	g2 := &Generic{Timeout: 5 * time.Second, TLSConfig: smtpTLS}
 	if err := g2.TestSMTP(context.Background(), mail.Settings{
-		Email: smtpFake.user, SMTPHost: shost, SMTPPort: sport, SMTPSecurity: mail.SecurityStartTLS,
-	}, smtpFake.pass); err != nil {
+		Email: smtpFake.User, SMTPHost: shost, SMTPPort: sport, SMTPSecurity: mail.SecurityStartTLS,
+	}, smtpFake.Pass); err != nil {
 		t.Fatalf("TestSMTP STARTTLS+LOGIN: %v", err)
 	}
-	if smtpFake.authUsed != "LOGIN" {
-		t.Fatalf("auth mechanism = %q, want LOGIN", smtpFake.authUsed)
+	if smtpFake.AuthUsed != "LOGIN" {
+		t.Fatalf("auth mechanism = %q, want LOGIN", smtpFake.AuthUsed)
 	}
 
 	// SMTP implicit TLS, PLAIN preferred when both are offered.
-	smtpFake2, smtpTLS2 := newFakeSMTP(t, false, "PLAIN LOGIN")
-	shost2, sport2 := smtpFake2.hostPort()
+	smtpFake2, smtpTLS2 := fakemail.NewSMTP(t, false, "PLAIN LOGIN")
+	shost2, sport2 := smtpFake2.HostPort()
 	g3 := &Generic{Timeout: 5 * time.Second, TLSConfig: smtpTLS2}
 	if err := g3.TestSMTP(context.Background(), mail.Settings{
-		Email: smtpFake2.user, SMTPHost: shost2, SMTPPort: sport2, SMTPSecurity: mail.SecurityTLS,
-	}, smtpFake2.pass); err != nil {
+		Email: smtpFake2.User, SMTPHost: shost2, SMTPPort: sport2, SMTPSecurity: mail.SecurityTLS,
+	}, smtpFake2.Pass); err != nil {
 		t.Fatalf("TestSMTP TLS+PLAIN: %v", err)
 	}
-	if smtpFake2.authUsed != "PLAIN" {
-		t.Fatalf("auth mechanism = %q, want PLAIN", smtpFake2.authUsed)
+	if smtpFake2.AuthUsed != "PLAIN" {
+		t.Fatalf("auth mechanism = %q, want PLAIN", smtpFake2.AuthUsed)
 	}
 }
 
 // TestIMAPStartTLS covers the IMAP STARTTLS upgrade path.
 func TestIMAPStartTLS(t *testing.T) {
-	fake, clientTLS := newFakeIMAP(t, true)
-	host, port := fake.hostPort()
+	fake, clientTLS := fakemail.NewIMAP(t, true)
+	host, port := fake.HostPort()
 	g := &Generic{Timeout: 5 * time.Second, TLSConfig: clientTLS}
 	folders, err := g.TestIMAP(context.Background(), mail.Settings{
-		Email: fake.user, IMAPHost: host, IMAPPort: port, IMAPSecurity: mail.SecurityStartTLS,
-	}, fake.pass)
+		Email: fake.User, IMAPHost: host, IMAPPort: port, IMAPSecurity: mail.SecurityStartTLS,
+	}, fake.Pass)
 	if err != nil {
 		t.Fatalf("TestIMAP STARTTLS: %v", err)
 	}

@@ -11,8 +11,6 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
-	"github.com/emersion/go-sasl"
-	"github.com/emersion/go-smtp"
 
 	"github.com/learningdog1/mailprune/internal/mail"
 )
@@ -212,45 +210,12 @@ func chooseAuthMechanism(advertised string) string {
 
 // TestSMTP implements Tester: TLS connect + AUTH, no message sent.
 func (g *Generic) TestSMTP(ctx context.Context, settings mail.Settings, secret string) error {
-	s, err := g.dial(ctx, settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity)
+	client, s, err := g.dialSMTP(ctx, settings, secret)
 	if err != nil {
-		return fmt.Errorf("SMTP 连接失败: %w", err)
+		return err
 	}
 	defer s.close()
-	var client *smtp.Client
-	if settings.SMTPSecurity == mail.SecurityStartTLS {
-		client, err = smtp.NewClientStartTLS(s.conn, g.tlsConfig(settings.SMTPHost))
-		if err != nil {
-			return fmt.Errorf("SMTP STARTTLS 失败: %w", err)
-		}
-		if deadline, ok := s.ctx.Deadline(); ok {
-			_ = s.conn.SetDeadline(deadline)
-		}
-	} else {
-		client = smtp.NewClient(s.conn)
-	}
 	defer func() { _ = client.Close() }()
-	client.CommandTimeout = s.remaining()
-	if err := client.Hello("mailprune.local"); err != nil {
-		return fmt.Errorf("SMTP 问候失败: %w", err)
-	}
-	client.CommandTimeout = s.remaining()
-	_, advertised := client.Extension("AUTH")
-	var auth sasl.Client
-	switch chooseAuthMechanism(advertised) {
-	case "PLAIN":
-		auth = sasl.NewPlainClient("", settings.Email, secret)
-	case "LOGIN":
-		auth = sasl.NewLoginClient(settings.Email, secret)
-	default:
-		if advertised == "" {
-			return fmt.Errorf("SMTP 服务器未宣告 AUTH，无法登录")
-		}
-		return fmt.Errorf("SMTP 服务器只支持不支持的认证方式: %s", advertised)
-	}
-	if err := client.Auth(auth); err != nil {
-		return fmt.Errorf("SMTP 登录失败: %w", err)
-	}
 	client.CommandTimeout = s.remaining()
 	return client.Quit()
 }

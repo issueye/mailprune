@@ -161,6 +161,49 @@ var migrations = []string{
 	INSERT INTO messages_fts (rowid, subject, from_name, from_addr, body)
 		SELECT m.id, m.subject, m.from_name, m.from_addr, COALESCE(b.text_plain, '')
 		FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id`,
+	// v4: compose/send (P3). Cc + References on messages for reply-all
+	// and threading; drafts (local-first, synced to the Drafts folder);
+	// outbox queue with honest states — uncertain means the DATA phase
+	// was interrupted and the message may already be delivered, so it
+	// must never auto-resend.
+	`ALTER TABLE messages ADD COLUMN cc_addrs TEXT NOT NULL DEFAULT '';
+	ALTER TABLE messages ADD COLUMN references_hdr TEXT NOT NULL DEFAULT '';
+	CREATE TABLE IF NOT EXISTS drafts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		to_addrs TEXT NOT NULL DEFAULT '',
+		cc_addrs TEXT NOT NULL DEFAULT '',
+		bcc_addrs TEXT NOT NULL DEFAULT '',
+		subject TEXT NOT NULL DEFAULT '',
+		body TEXT NOT NULL DEFAULT '',
+		in_reply_to TEXT NOT NULL DEFAULT '',
+		references_hdr TEXT NOT NULL DEFAULT '',
+		attachments_json TEXT NOT NULL DEFAULT '[]',
+		remote_folder TEXT NOT NULL DEFAULT '',
+		remote_uid INTEGER NOT NULL DEFAULT 0,
+		dirty INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_drafts_account ON drafts(account_id, updated_at DESC);
+	CREATE TABLE IF NOT EXISTS outbox (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		draft_id INTEGER NOT NULL DEFAULT 0,
+		message_id TEXT NOT NULL DEFAULT '',
+		subject TEXT NOT NULL DEFAULT '',
+		recipients TEXT NOT NULL DEFAULT '',
+		raw_send BLOB NOT NULL,
+		raw_sent BLOB NOT NULL,
+		state TEXT NOT NULL DEFAULT 'queued',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
+		next_retry_at INTEGER NOT NULL DEFAULT 0,
+		sent_appended INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state, next_retry_at)`,
 }
 
 // SchemaVersion returns the database user_version after migration.

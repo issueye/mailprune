@@ -38,8 +38,8 @@ func seedStore(t *testing.T) (*Store, Account, Folder) {
 // substrings, short terms fall back to LIKE, filters narrow.
 func TestBodyAndSearch(t *testing.T) {
 	st, account, folder := seedStore(t)
-	if version, err := st.SchemaVersion(); err != nil || version != 3 {
-		t.Fatalf("schema version = %d, %v; want 3", version, err)
+	if version, err := st.SchemaVersion(); err != nil || version != 4 {
+		t.Fatalf("schema version = %d, %v; want 4", version, err)
 	}
 	err := st.ApplyFolderSync(account.ID, folder.ID, mail.FolderSync{
 		Folder: folder.Folder, UIDValidity: 1, UIDNext: 3,
@@ -180,8 +180,8 @@ func TestMigrateV2ToV3Backfills(t *testing.T) {
 		t.Fatalf("Open v2 db: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if version, _ := st.SchemaVersion(); version != 3 {
-		t.Fatalf("version = %d, want 3", version)
+	if version, _ := st.SchemaVersion(); version != 4 {
+		t.Fatalf("version = %d, want 4", version)
 	}
 	message, err := st.GetMessage(1)
 	if err != nil || message.Message.BodyText != "旧正文内容可搜索" ||
@@ -192,5 +192,45 @@ func TestMigrateV2ToV3Backfills(t *testing.T) {
 	hits, err := st.Search(SearchQuery{Text: "内容可搜"})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("migrated search hits = %+v, %v", hits, err)
+	}
+}
+
+// TestOutboxClaimGuard: only one claimant wins; uncertain items are
+// never due automatically.
+func TestOutboxClaimGuard(t *testing.T) {
+	box, _ := secretbox.FromKey(make([]byte, secretbox.KeySize))
+	st, err := OpenMemory(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	account, err := st.CreateAccount(mail.Settings{
+		Email: "user@example.com", IMAPHost: "imap.example.com", IMAPPort: 993,
+		SMTPHost: "smtp.example.com", SMTPPort: 465,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.EnqueueOutbox(OutboxItem{
+		AccountID: account.ID, Subject: "x",
+		RawSend: []byte("raw"), RawSent: []byte("raw"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.ClaimOutbox(item.ID)
+	if err != nil || !first {
+		t.Fatalf("first claim = %v, %v", first, err)
+	}
+	second, err := st.ClaimOutbox(item.ID)
+	if err != nil || second {
+		t.Fatalf("second claim = %v, %v; want refused", second, err)
+	}
+	if err := st.FinishOutbox(item.ID, OutboxUncertain, "中断", 0, false); err != nil {
+		t.Fatal(err)
+	}
+	due, err := st.DueOutbox(1 << 62)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("uncertain due = %+v, %v", due, err)
 	}
 }

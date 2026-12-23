@@ -30,3 +30,12 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
 
 只在 provider 包内加预设或私有处理，主干零改动；私有扩展
 （如 X-GM-THRID 线程键）映射到 mail 的中立字段，不泄漏到主干。
+
+## 5. P3 发信接口
+
+- `Sender` 接口：`Send`（SMTP AUTH 协商 + MAIL/RCPT/DATA，错误带阶段，
+  DATA 阶段失败标 ambiguous 供上层防重复）、`Append`（IMAP APPEND 返回
+  UID）、`DeleteMessage`（标记 \Deleted + EXPUNGE，UIDPLUS 时 UID EXPUNGE）。
+- MIME 构建在 mailbox 层用 go-message（multipart、附件 base64、
+  中文主题/文件名 RFC 2047/2231 编码）；发送副本不含 Bcc 头，
+  已发送/草稿副本含 Bcc。

@@ -26,6 +26,9 @@ type Service struct {
 	PollInterval time.Duration
 	// AttachmentsDir is the content-addressed attachment store root.
 	AttachmentsDir string
+	// Sender overrides the write adapter; nil derives it from the
+	// syncer when it implements provider.Sender (the generic does).
+	Sender provider.Sender
 
 	mu           sync.Mutex
 	statuses     map[int64]SyncStatus

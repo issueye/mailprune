@@ -1,9 +1,7 @@
-package provider
-
-// Hand-written fake IMAP/SMTP servers speaking the real wire protocols
-// over real TLS, so connection tests and sync exercise the same code
-// paths as production. The IMAP fake keeps an in-memory mailbox the
-// tests can mutate between syncs (append, flag, expunge).
+// Package fakemail is hand-written fake IMAP/SMTP servers speaking the
+// real wire protocols over real TLS, shared by provider and mailbox
+// integration tests. Test-only: nothing in the shipped binary imports it.
+package fakemail
 
 import (
 	"bufio"
@@ -28,13 +26,32 @@ import (
 	"time"
 )
 
-// testTLS returns a server TLS config with a self-signed cert for
-// 127.0.0.1/localhost and a client config trusting it.
-func testTLS(t *testing.T) (server, client *tls.Config) {
+var (
+	sharedTLSOnce   sync.Once
+	sharedTLSServer *tls.Config
+	sharedTLSClient *tls.Config
+	sharedTLSErr    error
+)
+
+// TestTLS returns a server TLS config with a self-signed cert for
+// 127.0.0.1/localhost and a client config trusting it. The cert is
+// shared process-wide so one client config trusts every fake (IMAP and
+// SMTP together, as production roots would).
+func TestTLS(t *testing.T) (server, client *tls.Config) {
 	t.Helper()
+	sharedTLSOnce.Do(func() {
+		sharedTLSServer, sharedTLSClient, sharedTLSErr = makeTestTLS()
+	})
+	if sharedTLSErr != nil {
+		t.Fatal(sharedTLSErr)
+	}
+	return sharedTLSServer, sharedTLSClient
+}
+
+func makeTestTLS() (server, client *tls.Config, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -50,62 +67,62 @@ func testTLS(t *testing.T) (server, client *tls.Config) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	pool := x509.NewCertPool()
 	parsed, err := x509.ParseCertificate(der)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	pool.AddCert(parsed)
 	return &tls.Config{Certificates: []tls.Certificate{cert}},
-		&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
 }
 
-type fakeMsg struct {
-	uid   uint32
-	flags []string
-	raw   string
-	date  time.Time
+type Msg struct {
+	UID   uint32
+	Flags []string
+	Raw   string
+	Date  time.Time
 }
 
-type fakeFolder struct {
+type Folder struct {
 	uidValidity uint32
-	msgs        []fakeMsg
+	msgs        []Msg
 }
 
-func (f *fakeFolder) uidNext() uint32 {
+func (f *Folder) uidNext() uint32 {
 	next := uint32(1)
 	for _, m := range f.msgs {
-		if m.uid >= next {
-			next = m.uid + 1
+		if m.UID >= next {
+			next = m.UID + 1
 		}
 	}
 	return next
 }
 
-type fakeIMAP struct {
+type IMAP struct {
 	addr     string
-	user     string
-	pass     string
+	User     string
+	Pass     string
 	tlsCfg   *tls.Config
 	startTLS bool
 
 	mu      sync.Mutex
-	folders map[string]*fakeFolder
+	folders map[string]*Folder
 	order   []string
 	// idleCh receives a poke when a test appends mail during IDLE.
 	idleCh chan struct{}
 }
 
-func newFakeIMAP(t *testing.T, startTLS bool) (*fakeIMAP, *tls.Config) {
+func NewIMAP(t *testing.T, startTLS bool) (*IMAP, *tls.Config) {
 	t.Helper()
-	serverTLS, clientTLS := testTLS(t)
-	f := &fakeIMAP{
-		user: "user@example.com", pass: "auth-code-1234",
+	serverTLS, clientTLS := TestTLS(t)
+	f := &IMAP{
+		User: "user@example.com", Pass: "auth-code-1234",
 		tlsCfg: serverTLS, startTLS: startTLS,
-		folders: map[string]*fakeFolder{}, idleCh: make(chan struct{}, 16),
+		folders: map[string]*Folder{}, idleCh: make(chan struct{}, 16),
 	}
 	f.addFolder("INBOX", 1001)
 	f.addFolder("Sent", 1002)
@@ -132,17 +149,17 @@ func newFakeIMAP(t *testing.T, startTLS bool) (*fakeIMAP, *tls.Config) {
 	return f, clientTLS
 }
 
-func (f *fakeIMAP) addFolder(name string, uidValidity uint32) {
-	f.folders[name] = &fakeFolder{uidValidity: uidValidity}
+func (f *IMAP) addFolder(name string, uidValidity uint32) {
+	f.folders[name] = &Folder{uidValidity: uidValidity}
 	f.order = append(f.order, name)
 }
 
 // append adds a message with the next UID and pokes any IDLE session.
-func (f *fakeIMAP) append(folder, raw string, flags ...string) uint32 {
+func (f *IMAP) Append(folder, raw string, flags ...string) uint32 {
 	f.mu.Lock()
 	fld := f.folders[folder]
 	uid := fld.uidNext()
-	fld.msgs = append(fld.msgs, fakeMsg{uid: uid, flags: flags, raw: raw, date: time.Now()})
+	fld.msgs = append(fld.msgs, Msg{UID: uid, Flags: flags, Raw: raw, Date: time.Now()})
 	f.mu.Unlock()
 	select {
 	case f.idleCh <- struct{}{}:
@@ -151,30 +168,30 @@ func (f *fakeIMAP) append(folder, raw string, flags ...string) uint32 {
 	return uid
 }
 
-func (f *fakeIMAP) expunge(folder string, uid uint32) {
+func (f *IMAP) Expunge(folder string, uid uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fld := f.folders[folder]
 	kept := fld.msgs[:0]
 	for _, m := range fld.msgs {
-		if m.uid != uid {
+		if m.UID != uid {
 			kept = append(kept, m)
 		}
 	}
 	fld.msgs = kept
 }
 
-func (f *fakeIMAP) setFlags(folder string, uid uint32, flags ...string) {
+func (f *IMAP) SetFlags(folder string, uid uint32, flags ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i := range f.folders[folder].msgs {
-		if f.folders[folder].msgs[i].uid == uid {
-			f.folders[folder].msgs[i].flags = flags
+		if f.folders[folder].msgs[i].UID == uid {
+			f.folders[folder].msgs[i].Flags = flags
 		}
 	}
 }
 
-func (f *fakeIMAP) hostPort() (string, int) {
+func (f *IMAP) HostPort() (string, int) {
 	host, port, _ := net.SplitHostPort(f.addr)
 	p, _ := strconv.Atoi(port)
 	return host, p
@@ -184,7 +201,7 @@ var specialAttrs = map[string]string{
 	"Sent": `\Sent`, "Drafts": `\Drafts`, "Trash": `\Trash`, "Junk": `\Junk`,
 }
 
-func (f *fakeIMAP) serve(conn net.Conn) {
+func (f *IMAP) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	r := bufio.NewReader(conn)
 	w := bufio.NewWriter(conn)
@@ -228,7 +245,7 @@ func (f *fakeIMAP) serve(conn net.Conn) {
 			w = bufio.NewWriter(conn)
 		case "LOGIN":
 			user, pass := parseLogin(rest)
-			if user == f.user && pass == f.pass {
+			if user == f.User && pass == f.Pass {
 				send("%s OK login done", tag)
 			} else {
 				send("%s NO [AUTHENTICATIONFAILED] bad credentials", tag)
@@ -274,7 +291,7 @@ func (f *fakeIMAP) serve(conn net.Conn) {
 				f.mu.Lock()
 				var uids []string
 				for _, m := range f.folders[selected].msgs {
-					uids = append(uids, strconv.Itoa(int(m.uid)))
+					uids = append(uids, strconv.Itoa(int(m.UID)))
 				}
 				f.mu.Unlock()
 				send("* SEARCH %s", strings.Join(uids, " "))
@@ -282,12 +299,23 @@ func (f *fakeIMAP) serve(conn net.Conn) {
 			case "FETCH":
 				f.serveFetch(send, w, selected, sub[1])
 				send("%s OK fetch done", tag)
+			case "STORE":
+				f.serveStore(send, tag, selected, sub[1])
+			case "EXPUNGE":
+				want := parseUIDSet(strings.TrimSpace(sub[1]))
+				f.serveExpunge(send, tag, selected, want)
 			default:
 				send("%s BAD unknown uid command", tag)
 			}
 		case "FETCH":
 			f.serveFetch(send, w, selected, rest)
 			send("%s OK fetch done", tag)
+		case "APPEND":
+			f.serveAppend(send, r, tag, rest)
+		case "STORE":
+			f.serveStore(send, tag, selected, rest)
+		case "EXPUNGE":
+			f.serveExpunge(send, tag, selected, nil)
 		case "IDLE":
 			send("+ idling")
 			done := make(chan string, 1)
@@ -323,19 +351,148 @@ func (f *fakeIMAP) serve(conn net.Conn) {
 	}
 }
 
+// serveAppend handles APPEND <folder> [(flags)] {size} + literal.
+func (f *IMAP) serveAppend(send func(string, ...any), r *bufio.Reader, tag, rest string) {
+	fields := splitQuoted(rest)
+	if len(fields) == 0 {
+		send("%s BAD append syntax", tag)
+		return
+	}
+	folder := fields[0]
+	var flags []string
+	size := 0
+	if i := strings.Index(rest, "("); i >= 0 {
+		if j := strings.Index(rest[i:], ")"); j >= 0 {
+			flags = strings.Fields(rest[i+1 : i+j])
+		}
+	}
+	if i := strings.LastIndex(rest, "{"); i >= 0 {
+		size, _ = strconv.Atoi(strings.TrimSuffix(rest[i+1:], "}"))
+	}
+	send("+ ready for literal")
+	buf := make([]byte, size)
+	read := 0
+	for read < size {
+		n, err := r.Read(buf[read:])
+		if err != nil {
+			return
+		}
+		read += n
+	}
+	_, _ = r.ReadString('\n') // trailing CRLF
+	f.mu.Lock()
+	fld := f.folders[folder]
+	if fld == nil {
+		f.mu.Unlock()
+		send("%s NO no such mailbox", tag)
+		return
+	}
+	uid := fld.uidNext()
+	fld.msgs = append(fld.msgs, Msg{UID: uid, Flags: flags,
+		Raw: string(buf), Date: time.Now()})
+	validity := fld.uidValidity
+	f.mu.Unlock()
+	select {
+	case f.idleCh <- struct{}{}:
+	default:
+	}
+	send("%s OK [APPENDUID %d %d] append done", tag, validity, uid)
+}
+
+// serveStore handles [UID] STORE <set> +FLAGS.SILENT (\Deleted) etc.
+func (f *IMAP) serveStore(send func(string, ...any), tag, folder, rest string) {
+	setPart, _, _ := strings.Cut(rest, " ")
+	want := parseUIDSet(setPart)
+	var flags []string
+	if i := strings.Index(rest, "("); i >= 0 {
+		if j := strings.Index(rest[i:], ")"); j >= 0 {
+			flags = strings.Fields(rest[i+1 : i+j])
+		}
+	}
+	add := strings.Contains(rest, "+FLAGS")
+	del := strings.Contains(rest, "-FLAGS")
+	f.mu.Lock()
+	for i := range f.folders[folder].msgs {
+		m := &f.folders[folder].msgs[i]
+		if want != nil && !want[m.UID] {
+			continue
+		}
+		switch {
+		case add:
+			for _, flag := range flags {
+				found := false
+				for _, have := range m.Flags {
+					found = found || have == flag
+				}
+				if !found {
+					m.Flags = append(m.Flags, flag)
+				}
+			}
+		case del:
+			kept := m.Flags[:0]
+			for _, have := range m.Flags {
+				drop := false
+				for _, flag := range flags {
+					drop = drop || have == flag
+				}
+				if !drop {
+					kept = append(kept, have)
+				}
+			}
+			m.Flags = kept
+		default:
+			m.Flags = flags
+		}
+	}
+	f.mu.Unlock()
+	send("%s OK store done", tag)
+}
+
+// serveExpunge removes \Deleted messages (only want UIDs when given).
+func (f *IMAP) serveExpunge(send func(string, ...any), tag, folder string, want map[uint32]bool) {
+	f.mu.Lock()
+	fld := f.folders[folder]
+	kept := fld.msgs[:0]
+	var expunged []int
+	for i, m := range fld.msgs {
+		deleted := false
+		for _, flag := range m.Flags {
+			deleted = deleted || flag == `\Deleted`
+		}
+		if deleted && (want == nil || want[m.UID]) {
+			expunged = append(expunged, i+1)
+			continue
+		}
+		kept = append(kept, m)
+	}
+	fld.msgs = kept
+	f.mu.Unlock()
+	for _, seq := range expunged {
+		send("* %d EXPUNGE", seq)
+	}
+	send("%s OK expunge done", tag)
+}
+
+// folderMsgs returns a copy of one folder's messages for assertions.
+func (f *IMAP) FolderMsgs(folder string) []Msg {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Msg(nil), f.folders[folder].msgs...)
+}
+
 // serveFetch answers "UID FETCH <set> (<items>)" (rest = "<set> (<items>)").
 // Supported items: UID, FLAGS, ENVELOPE, INTERNALDATE, RFC822.SIZE,
 // BODYSTRUCTURE, BODY[]/BODY.PEEK[] and BODY[part]/BODY.PEEK[part].
-func (f *fakeIMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder, rest string) {
+func (f *IMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder, rest string) {
 	setPart, items := rest, ""
 	if i := strings.Index(rest, " "); i >= 0 {
 		setPart, items = rest[:i], strings.ToUpper(rest[i+1:])
 	}
 	want := parseUIDSet(setPart)
 	f.mu.Lock()
-	msgs := append([]fakeMsg(nil), f.folders[folder].msgs...)
+	msgs := append([]Msg(nil), f.folders[folder].msgs...)
 	f.mu.Unlock()
-	sort.Slice(msgs, func(i, j int) bool { return msgs[i].uid < msgs[j].uid })
+	sort.Slice(msgs, func(i, j int) bool { return msgs[i].UID < msgs[j].UID })
 	// Body section request, if any: BODY[] / BODY.PEEK[] / BODY.PEEK[2]...
 	section, hasSection := "", false
 	if i := strings.Index(items, "BODY"); i >= 0 {
@@ -345,28 +502,28 @@ func (f *fakeIMAP) serveFetch(send func(string, ...any), w *bufio.Writer, folder
 		}
 	}
 	for i, m := range msgs {
-		if want != nil && !want[m.uid] {
+		if want != nil && !want[m.UID] {
 			continue
 		}
-		fields := []string{fmt.Sprintf("UID %d", m.uid)}
+		fields := []string{fmt.Sprintf("UID %d", m.UID)}
 		if strings.Contains(items, "FLAGS") {
-			fields = append(fields, fmt.Sprintf("FLAGS (%s)", strings.Join(m.flags, " ")))
+			fields = append(fields, fmt.Sprintf("FLAGS (%s)", strings.Join(m.Flags, " ")))
 		}
 		if strings.Contains(items, "ENVELOPE") {
-			fields = append(fields, "ENVELOPE "+envelopeOf(m.raw))
+			fields = append(fields, "ENVELOPE "+envelopeOf(m.Raw))
 		}
 		if strings.Contains(items, "INTERNALDATE") {
-			fields = append(fields, fmt.Sprintf("INTERNALDATE %q", m.date.Format("02-Jan-2006 15:04:05 -0700")))
+			fields = append(fields, fmt.Sprintf("INTERNALDATE %q", m.Date.Format("02-Jan-2006 15:04:05 -0700")))
 		}
 		if strings.Contains(items, "RFC822.SIZE") {
-			fields = append(fields, fmt.Sprintf("RFC822.SIZE %d", len(m.raw)))
+			fields = append(fields, fmt.Sprintf("RFC822.SIZE %d", len(m.Raw)))
 		}
 		if strings.Contains(items, "BODYSTRUCTURE") {
-			fields = append(fields, "BODYSTRUCTURE "+bodyStructureOf(m.raw))
+			fields = append(fields, "BODYSTRUCTURE "+bodyStructureOf(m.Raw))
 		}
 		if hasSection {
 			// Literal must be the last field for the client's parser.
-			payload := sectionPayload(m.raw, section)
+			payload := sectionPayload(m.Raw, section)
 			// Responses name the section BODY[...]; PEEK is request-only.
 			label := strings.Replace(section, "BODY.PEEK", "BODY", 1)
 			_, _ = fmt.Fprintf(w, "* %d FETCH (%s %s {%d}\r\n%s)\r\n",
@@ -647,22 +804,34 @@ func envelopeOf(raw string) string {
 
 // ---- fake SMTP ----
 
-type fakeSMTP struct {
+type SMTP struct {
 	addr     string
-	user     string
-	pass     string
+	User     string
+	Pass     string
 	mechs    string // AUTH advertisement, e.g. "LOGIN" or "PLAIN LOGIN"
 	startTLS bool
 	tlsCfg   *tls.Config
 
 	mu       sync.Mutex
-	authUsed string
+	AuthUsed string
+	// captured submissions, in order.
+	sent []Submission
+	// RejectRcpt makes RCPT fail with 550; DropData closes the
+	// connection mid-DATA without a final reply (ambiguous outcome).
+	RejectRcpt bool
+	DropData   bool
 }
 
-func newFakeSMTP(t *testing.T, startTLS bool, mechs string) (*fakeSMTP, *tls.Config) {
+type Submission struct {
+	From  string
+	Rcpts []string
+	Raw   string
+}
+
+func NewSMTP(t *testing.T, startTLS bool, mechs string) (*SMTP, *tls.Config) {
 	t.Helper()
-	serverTLS, clientTLS := testTLS(t)
-	f := &fakeSMTP{user: "user@example.com", pass: "auth-code-1234",
+	serverTLS, clientTLS := TestTLS(t)
+	f := &SMTP{User: "user@example.com", Pass: "auth-code-1234",
 		mechs: mechs, startTLS: startTLS, tlsCfg: serverTLS}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -685,13 +854,13 @@ func newFakeSMTP(t *testing.T, startTLS bool, mechs string) (*fakeSMTP, *tls.Con
 	return f, clientTLS
 }
 
-func (f *fakeSMTP) hostPort() (string, int) {
+func (f *SMTP) HostPort() (string, int) {
 	host, port, _ := net.SplitHostPort(f.addr)
 	p, _ := strconv.Atoi(port)
 	return host, p
 }
 
-func (f *fakeSMTP) serve(conn net.Conn) {
+func (f *SMTP) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	r := bufio.NewReader(conn)
 	w := bufio.NewWriter(conn)
@@ -701,6 +870,7 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 	}
 	send("220 fake ESMTP ready")
 	tlsDone := !f.startTLS
+	var cur Submission
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -731,14 +901,14 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 			mech, initial, _ := strings.Cut(rest, " ")
 			mech = strings.ToUpper(mech)
 			f.mu.Lock()
-			f.authUsed = mech
+			f.AuthUsed = mech
 			f.mu.Unlock()
 			ok := false
 			switch mech {
 			case "PLAIN":
 				raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(initial))
 				parts := strings.Split(string(raw), "\x00")
-				ok = len(parts) == 3 && parts[1] == f.user && parts[2] == f.pass
+				ok = len(parts) == 3 && parts[1] == f.User && parts[2] == f.Pass
 			case "LOGIN":
 				// go-sasl sends the username as initial response; the
 				// classic two-challenge flow has none. Support both.
@@ -753,13 +923,47 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 				send("334 UGFzc3dvcmQ6")
 				passLine, _ := r.ReadString('\n')
 				pass, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(passLine))
-				ok = string(user) == f.user && string(pass) == f.pass
+				ok = string(user) == f.User && string(pass) == f.Pass
 			}
 			if ok {
 				send("235 authentication successful")
 			} else {
 				send("535 authentication failed")
 			}
+		case "MAIL":
+			cur = Submission{From: smtpAddr(rest)}
+			send("250 OK")
+		case "RCPT":
+			if f.RejectRcpt {
+				send("550 mailbox unavailable")
+				continue
+			}
+			cur.Rcpts = append(cur.Rcpts, smtpAddr(rest))
+			send("250 OK")
+		case "DATA":
+			send("354 end with <CR><LF>.<CR><LF>")
+			var body strings.Builder
+			for {
+				dataLine, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if strings.TrimRight(dataLine, "\r\n") == "." {
+					break
+				}
+				body.WriteString(strings.TrimPrefix(dataLine, "."))
+			}
+			if f.DropData {
+				// Vanish after the final dot: the client cannot know
+				// whether the message was accepted.
+				return
+			}
+			cur.Raw = body.String()
+			f.mu.Lock()
+			f.sent = append(f.sent, cur)
+			f.mu.Unlock()
+			cur = Submission{}
+			send("250 queued")
 		case "QUIT":
 			send("221 bye")
 			return
@@ -769,4 +973,20 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 			send("502 command not implemented")
 		}
 	}
+}
+
+func smtpAddr(rest string) string {
+	if i := strings.Index(rest, "<"); i >= 0 {
+		if j := strings.Index(rest[i:], ">"); j >= 0 {
+			return rest[i+1 : i+j]
+		}
+	}
+	return strings.TrimSpace(rest)
+}
+
+// submissions returns captured SMTP submissions.
+func (f *SMTP) Submissions() []Submission {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Submission(nil), f.sent...)
 }

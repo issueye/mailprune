@@ -143,6 +143,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	// Progressive body fetch: envelope sync is already committed and
 	// reported ok; bodies backfill newest-first within this round.
 	s.backfillBodies(ctx, accountID)
+	s.SyncDirtyDrafts(ctx, accountID)
 	return nil
 }
 
@@ -177,6 +178,13 @@ func (s *Service) Start(ctx context.Context) {
 	s.workers = map[int64]bool{}
 	s.mu.Unlock()
 
+	// A previous process may have died mid-DATA: those items are
+	// uncertain, never auto-resent.
+	if n, err := s.store.RecoverSending(); err == nil && n > 0 {
+		s.log.Warn("Recovered interrupted sends as uncertain",
+			map[string]any{"count": n})
+	}
+	go s.outboxLoop(engineCtx)
 	accounts, err := s.store.ListAccounts()
 	if err != nil {
 		s.log.Warn("Sync engine start", map[string]any{"error": err.Error()})

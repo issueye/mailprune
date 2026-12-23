@@ -1,0 +1,375 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// DraftAttachment references one compose attachment already copied into
+// the content-addressed attachments directory.
+type DraftAttachment struct {
+	Filename    string
+	MimeType    string
+	Size        int64
+	SHA256      string
+	StoragePath string // relative to attachments dir
+}
+
+// Draft is one locally stored draft. Dirty means the server copy in
+// RemoteFolder/RemoteUID is stale (or absent) and needs re-APPEND.
+type Draft struct {
+	ID           int64
+	AccountID    int64
+	To           string
+	Cc           string
+	Bcc          string
+	Subject      string
+	Body         string
+	InReplyTo    string
+	References   string
+	Attachments  []DraftAttachment
+	RemoteFolder string
+	RemoteUID    uint32
+	Dirty        bool
+	CreatedAt    int64
+	UpdatedAt    int64
+}
+
+const draftColumns = `id, account_id, to_addrs, cc_addrs, bcc_addrs, subject,
+	body, in_reply_to, references_hdr, attachments_json, remote_folder,
+	remote_uid, dirty, created_at, updated_at`
+
+func scanDraft(row interface{ Scan(...any) error }) (Draft, error) {
+	var d Draft
+	var attachments string
+	var dirty int
+	err := row.Scan(&d.ID, &d.AccountID, &d.To, &d.Cc, &d.Bcc, &d.Subject,
+		&d.Body, &d.InReplyTo, &d.References, &attachments, &d.RemoteFolder,
+		&d.RemoteUID, &dirty, &d.CreatedAt, &d.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Draft{}, ErrNotFound
+	}
+	if err != nil {
+		return Draft{}, err
+	}
+	d.Dirty = dirty != 0
+	_ = json.Unmarshal([]byte(attachments), &d.Attachments)
+	if d.Attachments == nil {
+		d.Attachments = []DraftAttachment{}
+	}
+	return d, nil
+}
+
+// SaveDraft inserts (ID 0) or updates a draft, always marking it dirty:
+// the server copy is reconciled by the mailbox layer afterwards.
+func (s *Store) SaveDraft(d Draft) (Draft, error) {
+	attachments, _ := json.Marshal(d.Attachments)
+	if d.Attachments == nil {
+		attachments = []byte("[]")
+	}
+	now := time.Now().UnixMilli()
+	if d.ID == 0 {
+		res, err := s.db.Exec(`INSERT INTO drafts
+			(account_id, to_addrs, cc_addrs, bcc_addrs, subject, body,
+			 in_reply_to, references_hdr, attachments_json, remote_folder,
+			 remote_uid, dirty, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+			d.AccountID, d.To, d.Cc, d.Bcc, d.Subject, d.Body,
+			d.InReplyTo, d.References, string(attachments), d.RemoteFolder,
+			d.RemoteUID, now, now)
+		if err != nil {
+			return Draft{}, fmt.Errorf("store: create draft: %w", err)
+		}
+		id, _ := res.LastInsertId()
+		return s.GetDraft(id)
+	}
+	res, err := s.db.Exec(`UPDATE drafts SET account_id=?, to_addrs=?, cc_addrs=?,
+		bcc_addrs=?, subject=?, body=?, in_reply_to=?, references_hdr=?,
+		attachments_json=?, dirty=1, updated_at=? WHERE id=?`,
+		d.AccountID, d.To, d.Cc, d.Bcc, d.Subject, d.Body,
+		d.InReplyTo, d.References, string(attachments), now, d.ID)
+	if err != nil {
+		return Draft{}, fmt.Errorf("store: update draft: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Draft{}, ErrNotFound
+	}
+	return s.GetDraft(d.ID)
+}
+
+// GetDraft returns one draft.
+func (s *Store) GetDraft(id int64) (Draft, error) {
+	return scanDraft(s.db.QueryRow(`SELECT `+draftColumns+` FROM drafts WHERE id=?`, id))
+}
+
+// ListDrafts returns drafts newest-edited first; accountID 0 is all.
+func (s *Store) ListDrafts(accountID int64) ([]Draft, error) {
+	query := `SELECT ` + draftColumns + ` FROM drafts`
+	var args []any
+	if accountID != 0 {
+		query += ` WHERE account_id=?`
+		args = append(args, accountID)
+	}
+	query += ` ORDER BY updated_at DESC, id DESC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Draft{}
+	for rows.Next() {
+		d, err := scanDraft(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// DirtyDrafts returns drafts whose server copy is stale.
+func (s *Store) DirtyDrafts(accountID int64) ([]Draft, error) {
+	rows, err := s.db.Query(`SELECT `+draftColumns+` FROM drafts
+		WHERE dirty=1 AND (?=0 OR account_id=?) ORDER BY updated_at`, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Draft{}
+	for rows.Next() {
+		d, err := scanDraft(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// MarkDraftSynced records the server copy and clears dirty, but only if
+// the draft has not been edited since the APPEND started (updated_at
+// guard), so a concurrent edit is never marked synced by mistake.
+func (s *Store) MarkDraftSynced(id int64, folder string, uid uint32, editedAt int64) error {
+	_, err := s.db.Exec(`UPDATE drafts SET remote_folder=?, remote_uid=?,
+		dirty=CASE WHEN updated_at=? THEN 0 ELSE 1 END WHERE id=?`,
+		folder, uid, editedAt, id)
+	return err
+}
+
+// DeleteDraft removes a local draft.
+func (s *Store) DeleteDraft(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM drafts WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// OutboxState is one queued message's honest delivery state.
+type OutboxState string
+
+const (
+	OutboxQueued    OutboxState = "queued"
+	OutboxSending   OutboxState = "sending"
+	OutboxFailed    OutboxState = "failed"
+	OutboxUncertain OutboxState = "uncertain" // DATA interrupted: may be delivered
+	OutboxSent      OutboxState = "sent"
+)
+
+// OutboxItem is one queued outgoing message with both raw copies:
+// RawSend (no Bcc header) for SMTP, RawSent (with Bcc) for APPEND.
+type OutboxItem struct {
+	ID           int64
+	AccountID    int64
+	DraftID      int64
+	MessageID    string
+	Subject      string
+	Recipients   string
+	RawSend      []byte
+	RawSent      []byte
+	State        OutboxState
+	Attempts     int
+	LastError    string
+	NextRetryAt  int64
+	SentAppended bool
+	CreatedAt    int64
+	UpdatedAt    int64
+}
+
+const outboxColumns = `id, account_id, draft_id, message_id, subject,
+	recipients, raw_send, raw_sent, state, attempts, last_error,
+	next_retry_at, sent_appended, created_at, updated_at`
+
+func scanOutbox(row interface{ Scan(...any) error }) (OutboxItem, error) {
+	var item OutboxItem
+	var appended int
+	err := row.Scan(&item.ID, &item.AccountID, &item.DraftID, &item.MessageID,
+		&item.Subject, &item.Recipients, &item.RawSend, &item.RawSent,
+		&item.State, &item.Attempts, &item.LastError, &item.NextRetryAt,
+		&appended, &item.CreatedAt, &item.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, ErrNotFound
+	}
+	item.SentAppended = appended != 0
+	return item, err
+}
+
+// EnqueueOutbox inserts a queued message.
+func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, error) {
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`INSERT INTO outbox
+		(account_id, draft_id, message_id, subject, recipients, raw_send,
+		 raw_sent, state, attempts, last_error, next_retry_at, sent_appended,
+		 created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, '', 0, 0, ?, ?)`,
+		item.AccountID, item.DraftID, item.MessageID, item.Subject,
+		item.Recipients, item.RawSend, item.RawSent, now, now)
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("store: enqueue: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.GetOutbox(id)
+}
+
+// GetOutbox returns one item.
+func (s *Store) GetOutbox(id int64) (OutboxItem, error) {
+	return scanOutbox(s.db.QueryRow(`SELECT `+outboxColumns+` FROM outbox WHERE id=?`, id))
+}
+
+// ListOutbox returns every item not yet fully done (sent+appended rows
+// are kept for history but hidden), oldest first; accountID 0 is all.
+func (s *Store) ListOutbox(accountID int64) ([]OutboxItem, error) {
+	rows, err := s.db.Query(`SELECT `+outboxColumns+` FROM outbox
+		WHERE (?=0 OR account_id=?)
+		AND NOT (state='sent' AND sent_appended=1)
+		ORDER BY created_at, id`, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []OutboxItem{}
+	for rows.Next() {
+		item, err := scanOutbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// OutboxCounts returns pending counts by state for the badge.
+func (s *Store) OutboxCounts() (map[OutboxState]int, error) {
+	rows, err := s.db.Query(`SELECT state, COUNT(*) FROM outbox
+		WHERE NOT (state='sent' AND sent_appended=1) GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[OutboxState]int{}
+	for rows.Next() {
+		var state OutboxState
+		var n int
+		if err := rows.Scan(&state, &n); err != nil {
+			return nil, err
+		}
+		out[state] = n
+	}
+	return out, rows.Err()
+}
+
+// DueOutbox returns items ready to process: queued, failed past their
+// backoff, or sent-but-not-appended past their backoff (APPEND retry
+// only, never a resend). Uncertain items are never due automatically.
+func (s *Store) DueOutbox(nowMs int64) ([]OutboxItem, error) {
+	rows, err := s.db.Query(`SELECT `+outboxColumns+` FROM outbox
+		WHERE state='queued'
+		   OR (state='failed' AND next_retry_at>0 AND next_retry_at<=?)
+		   OR (state='sent' AND sent_appended=0 AND next_retry_at<=?)
+		ORDER BY created_at, id`, nowMs, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []OutboxItem{}
+	for rows.Next() {
+		item, err := scanOutbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ClaimOutbox moves queued/failed to sending atomically; false means
+// someone else claimed it (or it is no longer sendable), so the caller
+// must not send — this is the duplicate-send guard.
+func (s *Store) ClaimOutbox(id int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE outbox SET state='sending', attempts=attempts+1,
+		updated_at=? WHERE id=? AND state IN ('queued', 'failed')`,
+		time.Now().UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// FinishOutbox records a processing outcome.
+func (s *Store) FinishOutbox(id int64, state OutboxState, lastErr string,
+	nextRetryAt int64, appended bool) error {
+	_, err := s.db.Exec(`UPDATE outbox SET state=?, last_error=?,
+		next_retry_at=?, sent_appended=?, updated_at=? WHERE id=?`,
+		state, lastErr, nextRetryAt, boolToInt(appended),
+		time.Now().UnixMilli(), id)
+	return err
+}
+
+// RetryOutbox requeues a failed/uncertain item for manual retry. The
+// attempts counter resets so backoff starts fresh; for uncertain items
+// the caller must have warned that a duplicate is possible.
+func (s *Store) RetryOutbox(id int64) error {
+	res, err := s.db.Exec(`UPDATE outbox SET state='queued', attempts=0,
+		next_retry_at=0, updated_at=? WHERE id=? AND state IN ('failed', 'uncertain')`,
+		time.Now().UnixMilli(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteOutbox discards an item (not while sending).
+func (s *Store) DeleteOutbox(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM outbox WHERE id=? AND state != 'sending'`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RecoverSending marks leftover sending rows uncertain at startup: the
+// process died mid-DATA, delivery is unknown, auto-resend is forbidden.
+func (s *Store) RecoverSending() (int64, error) {
+	res, err := s.db.Exec(`UPDATE outbox SET state='uncertain',
+		last_error='发送中断，投递结果不确定，请确认后再手动重试',
+		next_retry_at=0, updated_at=? WHERE state='sending'`,
+		time.Now().UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}

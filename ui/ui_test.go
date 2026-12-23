@@ -256,3 +256,113 @@ func TestSearchAndAttachmentSave(t *testing.T) {
 		t.Fatalf("note = %q, want saved path", state.note)
 	}
 }
+
+// fakeSenderSyncer records sends/appends for compose tests.
+type fakeSenderSyncer struct {
+	fakeFetcherSyncer
+	sent     []string
+	appended []string
+}
+
+func (f *fakeSenderSyncer) Send(ctx context.Context, s mail.Settings,
+	secret, from string, rcpts []string, raw []byte) error {
+	f.sent = append(f.sent, from+" -> "+strings.Join(rcpts, ","))
+	return nil
+}
+
+func (f *fakeSenderSyncer) Append(ctx context.Context, s mail.Settings,
+	secret, folder string, flags []string, raw []byte) (uint32, error) {
+	f.appended = append(f.appended, folder)
+	return uint32(len(f.appended)), nil
+}
+
+func (f *fakeSenderSyncer) DeleteMessage(ctx context.Context, s mail.Settings,
+	secret, folder string, uid uint32) error {
+	return nil
+}
+
+// TestComposeSendAndReply drives P3 UI: write mail from the header,
+// send it, then reply to a seeded message and send the reply.
+func TestComposeSendAndReply(t *testing.T) {
+	syncer := &fakeSenderSyncer{}
+	a, err := app.New(app.Options{DataDir: t.TempDir(), Tester: fakeTester{},
+		Syncer: syncer})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(a.Close)
+	account, err := a.Store.CreateAccount(mail.Settings{
+		Email: "user@example.com", ProviderKind: "manual",
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPSecurity: mail.SecurityTLS,
+		SMTPHost: "smtp.example.com", SMTPPort: 465, SMTPSecurity: mail.SecurityTLS,
+		AuthKind: mail.AuthPassword,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMessage(t, a, account.ID, 1, "原始主题", "original body", true)
+
+	state := newUIState(a)
+	tt := gui.NewTester(state.view, 1240, 900)
+	tt.Frame()
+	if err := tt.Click("✎ 写邮件"); err != nil {
+		t.Fatalf("open compose: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	for _, want := range []string{"发件人", "收件人", "抄送", "密送", "主题", "正文", "存草稿", "发送"} {
+		if !tt.HasText(want) {
+			t.Fatalf("compose missing %q; texts: %v", want, tt.Texts())
+		}
+	}
+	if state.cFromEmail != "user@example.com" {
+		t.Fatalf("from = %q", state.cFromEmail)
+	}
+	state.cTo = "alice@example.com"
+	state.cSubject = "你好"
+	state.cBody = "正文内容"
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("send click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if state.composeOpen {
+		t.Fatal("compose still open after send")
+	}
+	if len(syncer.sent) != 1 || !strings.Contains(syncer.sent[0], "alice@example.com") {
+		t.Fatalf("sent = %v", syncer.sent)
+	}
+	if !strings.Contains(state.note, "已发送") {
+		t.Fatalf("note = %q", state.note)
+	}
+
+	// Reply to the seeded message.
+	if err := tt.Click("原始主题"); err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("↩ 回复"); err != nil {
+		t.Fatalf("reply click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !state.composeOpen || state.cSubject != "Re: 原始主题" ||
+		!strings.Contains(state.cTo, "alice@example.com") ||
+		!strings.Contains(state.cBody, "> original body") {
+		t.Fatalf("reply compose = open %v to %q subject %q body %q",
+			state.composeOpen, state.cTo, state.cSubject, state.cBody)
+	}
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("reply send: %v", err)
+	}
+	tt.Frame()
+	if len(syncer.sent) != 2 {
+		t.Fatalf("sent after reply = %v", syncer.sent)
+	}
+	// Outbox rail entry exists and is empty after successful sends.
+	if err := tt.Click("发件箱"); err != nil {
+		t.Fatalf("outbox click: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("发件箱是空的") {
+		t.Fatalf("outbox empty state missing; texts: %v", tt.Texts())
+	}
+}

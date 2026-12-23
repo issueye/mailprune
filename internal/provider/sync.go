@@ -177,13 +177,17 @@ func messageFromBuffer(buf *imapclient.FetchMessageBuffer, flags mail.FlagState)
 			m.FromName = env.From[0].Name
 			m.FromAddr = env.From[0].Addr()
 		}
-		var to []string
-		for _, addr := range env.To {
-			if a := addr.Addr(); a != "" {
-				to = append(to, a)
+		joinAddrs := func(addrs []imap.Address) string {
+			var out []string
+			for _, addr := range addrs {
+				if a := addr.Addr(); a != "" {
+					out = append(out, a)
+				}
 			}
+			return strings.Join(out, ", ")
 		}
-		m.ToAddrs = strings.Join(to, ", ")
+		m.ToAddrs = joinAddrs(env.To)
+		m.CcAddrs = joinAddrs(env.Cc)
 	}
 	if m.DateUnixMilli == 0 && !buf.InternalDate.IsZero() {
 		m.DateUnixMilli = buf.InternalDate.UnixMilli()
@@ -283,7 +287,8 @@ func (g *Generic) FetchBody(ctx context.Context, settings mail.Settings, secret 
 	m := mail.Message{}
 	parseBody(&m, raw)
 	return mail.BodyContent{Text: m.BodyText, RemoteImages: m.RemoteImages,
-		Links: m.Links}, m.Attachments, nil
+			Links: m.Links, References: m.References, CcAddrs: m.CcAddrs},
+		m.Attachments, nil
 }
 
 // FetchAttachment implements Fetcher: BODY.PEEK[part] decoded per the
@@ -336,6 +341,16 @@ func decodePart(raw []byte, encoding string) ([]byte, error) {
 // never loaded) and attachment metadata from a raw message.
 func parseBody(m *mail.Message, raw []byte) {
 	reader, err := gomail.CreateReader(bytes.NewReader(raw))
+	if err == nil {
+		m.References = strings.Join(strings.Fields(reader.Header.Get("References")), " ")
+		if cc, err := reader.Header.AddressList("Cc"); err == nil {
+			var addrs []string
+			for _, addr := range cc {
+				addrs = append(addrs, addr.Address)
+			}
+			m.CcAddrs = strings.Join(addrs, ", ")
+		}
+	}
 	if err != nil {
 		// Malformed MIME: keep whatever follows the header block.
 		if _, body, ok := strings.Cut(string(raw), "\r\n\r\n"); ok {

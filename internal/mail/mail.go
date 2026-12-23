@@ -88,6 +88,10 @@ type BodyContent struct {
 	Text         string
 	RemoteImages bool
 	Links        []Link
+	// References and CcAddrs ride along from the raw headers, which the
+	// envelope sync cannot see (References) or may have missed.
+	References string
+	CcAddrs    string
 }
 
 // Message is one synced message: envelope, flags and attachment
@@ -95,12 +99,16 @@ type BodyContent struct {
 // fetched (progressively in the background, or on open). Remote images
 // are never loaded, only flagged so the UI can say they were blocked.
 type Message struct {
-	UID            uint32
-	MessageID      string
-	Subject        string
-	FromName       string
-	FromAddr       string
-	ToAddrs        string
+	UID       uint32
+	MessageID string
+	Subject   string
+	FromName  string
+	FromAddr  string
+	ToAddrs   string
+	CcAddrs   string
+	// References is the space-separated Message-ID chain from the
+	// References header, angle brackets kept, for reply threading.
+	References     string
 	DateUnixMilli  int64
 	Snippet        string
 	BodyText       string
@@ -143,4 +151,42 @@ type FolderSync struct {
 // SyncResult is one account's whole sync outcome.
 type SyncResult struct {
 	Folders []FolderSync
+}
+
+// Address is one mailbox address with an optional display name.
+type Address struct {
+	Name string
+	Addr string
+}
+
+// String renders "Name <addr>" or the bare address.
+func (a Address) String() string {
+	if a.Name == "" {
+		return a.Addr
+	}
+	return a.Name + " <" + a.Addr + ">"
+}
+
+// OutgoingAttachment is one file riding on an outgoing message; Data is
+// the raw bytes (base64 happens at MIME build time).
+type OutgoingAttachment struct {
+	Filename string
+	MimeType string
+	Data     []byte
+}
+
+// Outgoing is one message being composed/sent, protocol-neutral.
+// InReplyTo and References carry Message-IDs with angle brackets.
+type Outgoing struct {
+	From        Address
+	To          []Address
+	Cc          []Address
+	Bcc         []Address
+	Subject     string
+	Text        string
+	Attachments []OutgoingAttachment
+	InReplyTo   string
+	References  []string
+	// MessageID is generated at build time when empty.
+	MessageID string
 }

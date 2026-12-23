@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/learningdog1/mailprune/internal/fakemail"
 	"github.com/learningdog1/mailprune/internal/mail"
 )
 
@@ -29,20 +30,20 @@ const htmlMail = "From: News <news@example.com>\r\nTo: user@example.com\r\n" +
 // the new UID, expunged mail leaves the present set, flags reconcile;
 // bodies and attachment parts then fetch on demand (P2).
 func TestSyncIncrementalAgainstFake(t *testing.T) {
-	fake, clientTLS := newFakeIMAP(t, false)
-	host, port := fake.hostPort()
-	settings := mail.Settings{Email: fake.user, IMAPHost: host, IMAPPort: port,
+	fake, clientTLS := fakemail.NewIMAP(t, false)
+	host, port := fake.HostPort()
+	settings := mail.Settings{Email: fake.User, IMAPHost: host, IMAPPort: port,
 		IMAPSecurity: mail.SecurityTLS}
 	g := &Generic{Timeout: 10 * time.Second, TLSConfig: clientTLS}
 	ctx := context.Background()
 
-	uid1 := fake.append("INBOX", rawMail("Alice <alice@example.com>", "First",
+	uid1 := fake.Append("INBOX", rawMail("Alice <alice@example.com>", "First",
 		"Mon, 22 Dec 2026 08:00:00 +0800", "first body"))
-	uid2 := fake.append("INBOX", htmlMail, `\Seen`)
-	fake.append("Sent", rawMail("Me <user@example.com>", "Sent one",
+	uid2 := fake.Append("INBOX", htmlMail, `\Seen`)
+	fake.Append("Sent", rawMail("Me <user@example.com>", "Sent one",
 		"Mon, 22 Dec 2026 08:30:00 +0800", "sent body"), `\Seen`)
 
-	result, err := g.Sync(ctx, settings, fake.pass, nil)
+	result, err := g.Sync(ctx, settings, fake.Pass, nil)
 	if err != nil {
 		t.Fatalf("first Sync: %v", err)
 	}
@@ -69,7 +70,7 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 	}
 
 	// On-demand body: HTML converted, remote images flagged, link domain real.
-	body, _, err := g.FetchBody(ctx, settings, fake.pass, "INBOX", uid2)
+	body, _, err := g.FetchBody(ctx, settings, fake.Pass, "INBOX", uid2)
 	if err != nil {
 		t.Fatalf("FetchBody: %v", err)
 	}
@@ -81,13 +82,13 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 		body.Links[0].Text != "点击查看" {
 		t.Fatalf("links = %+v", body.Links)
 	}
-	plain, _, err := g.FetchBody(ctx, settings, fake.pass, "INBOX", uid1)
+	plain, _, err := g.FetchBody(ctx, settings, fake.Pass, "INBOX", uid1)
 	if err != nil || !strings.Contains(plain.Text, "first body") {
 		t.Fatalf("plain body = %+v, %v", plain, err)
 	}
 
 	// On-demand attachment part, transfer-decoded.
-	data, err := g.FetchAttachment(ctx, settings, fake.pass, "INBOX", uid2, "2", "base64")
+	data, err := g.FetchAttachment(ctx, settings, fake.Pass, "INBOX", uid2, "2", "base64")
 	if err != nil || string(data) != "PDF" {
 		t.Fatalf("attachment = %q, %v", data, err)
 	}
@@ -96,15 +97,15 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 	}
 
 	// Mutate: one new, one expunged, one flag flip.
-	uid3 := fake.append("INBOX", rawMail("Bob <bob@example.com>", "Third",
+	uid3 := fake.Append("INBOX", rawMail("Bob <bob@example.com>", "Third",
 		"Tue, 23 Dec 2026 08:00:00 +0800", "third body"))
-	fake.expunge("INBOX", uid1)
-	fake.setFlags("INBOX", uid2, `\Seen`, `\Flagged`)
+	fake.Expunge("INBOX", uid1)
+	fake.SetFlags("INBOX", uid2, `\Seen`, `\Flagged`)
 
 	cursors := map[string]mail.FolderCursor{
 		"INBOX": {UIDValidity: inbox.UIDValidity, MaxUID: uid2},
 	}
-	result, err = g.Sync(ctx, settings, fake.pass, cursors)
+	result, err = g.Sync(ctx, settings, fake.Pass, cursors)
 	if err != nil {
 		t.Fatalf("second Sync: %v", err)
 	}
@@ -130,7 +131,7 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 
 	// UIDValidity reset refetches everything present.
 	cursors["INBOX"] = mail.FolderCursor{UIDValidity: 9999, MaxUID: uid3}
-	result, err = g.Sync(ctx, settings, fake.pass, cursors)
+	result, err = g.Sync(ctx, settings, fake.Pass, cursors)
 	if err != nil {
 		t.Fatalf("validity-reset Sync: %v", err)
 	}
@@ -146,9 +147,9 @@ func TestSyncIncrementalAgainstFake(t *testing.T) {
 
 // TestWatchIdleReturnsOnNewMail: IDLE wakes when mail arrives.
 func TestWatchIdleReturnsOnNewMail(t *testing.T) {
-	fake, clientTLS := newFakeIMAP(t, false)
-	host, port := fake.hostPort()
-	settings := mail.Settings{Email: fake.user, IMAPHost: host, IMAPPort: port,
+	fake, clientTLS := fakemail.NewIMAP(t, false)
+	host, port := fake.HostPort()
+	settings := mail.Settings{Email: fake.User, IMAPHost: host, IMAPPort: port,
 		IMAPSecurity: mail.SecurityTLS}
 	g := &Generic{Timeout: 10 * time.Second, TLSConfig: clientTLS}
 
@@ -157,11 +158,11 @@ func TestWatchIdleReturnsOnNewMail(t *testing.T) {
 	notified := make(chan struct{}, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- g.Watch(ctx, settings, fake.pass, func() { notified <- struct{}{} })
+		done <- g.Watch(ctx, settings, fake.Pass, func() { notified <- struct{}{} })
 	}()
 	// Give IDLE a moment to arm, then deliver mail.
 	time.Sleep(300 * time.Millisecond)
-	fake.append("INBOX", rawMail("Carol <carol@example.com>", "Ping",
+	fake.Append("INBOX", rawMail("Carol <carol@example.com>", "Ping",
 		"Tue, 23 Dec 2026 09:00:00 +0800", "ping"))
 	select {
 	case err := <-done:

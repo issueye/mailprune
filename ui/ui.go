@@ -53,6 +53,26 @@ type uiState struct {
 
 	pendingDelete int64
 
+	// Compose panel + drafts/outbox (P3).
+	composeOpen    bool
+	cDraftID       int64
+	cAccountID     int64
+	cFromEmail     string
+	cTo, cCc, cBcc string
+	cSubject       string
+	cBody          string
+	cInReplyTo     string
+	cReferences    string
+	cAttachments   []store.DraftAttachment
+	cAttachPath    string
+	cErr           string
+	cSnapshot      string
+	cDirtySince    time.Time
+	drafts         []store.Draft
+	outbox         []store.OutboxItem
+	showOutbox     bool
+	confirmRetry   int64
+
 	// Add-account form.
 	showForm      bool
 	presetName    string
@@ -144,6 +164,31 @@ func (s *uiState) refresh() {
 	if err != nil {
 		s.loadErr = err.Error()
 		return
+	}
+	if drafts, err := s.app.Mailbox.Drafts(ctx, s.viewAccountID); err == nil {
+		s.drafts = drafts
+	}
+	if outbox, err := s.app.Mailbox.Outbox(ctx, s.viewAccountID); err == nil {
+		s.outbox = outbox
+	}
+	// A local draft APPENDed to Drafts syncs back as a message; hide
+	// that copy so the draft appears once (as the editable local row).
+	if len(s.drafts) > 0 {
+		remote := map[[2]int64]bool{}
+		for _, d := range s.drafts {
+			if d.RemoteUID != 0 {
+				remote[[2]int64{d.AccountID, int64(d.RemoteUID)}] = true
+			}
+		}
+		filtered := messages[:0]
+		for _, m := range messages {
+			if m.FolderSpecial == mail.SpecialDrafts &&
+				remote[[2]int64{m.AccountID, int64(m.Message.UID)}] {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		messages = filtered
 	}
 	s.messages = messages
 	keep := false
@@ -388,6 +433,9 @@ func (s *uiState) view(c *gui.Context) {
 				}
 			}
 		})
+		if s.composeOpen {
+			s.composePanel(c)
+		}
 		if s.note != "" {
 			gui.Text(c, s.note).FontSize(11).TextColor(t.TextMuted).Padding(6, 14)
 		}
@@ -441,7 +489,11 @@ func (s *uiState) header(c *gui.Context) {
 			s.dark = !s.dark
 		}
 		if components.Button(c, "✎ 写邮件", components.ButtonPrimary).Clicked() {
-			s.note = "写邮件在 P3 阶段"
+			if len(s.accounts) == 0 {
+				s.note = "先添加账号再写邮件"
+			} else {
+				s.openCompose(mailbox.DraftInput{AccountID: s.defaultComposeAccount()})
+			}
 		}
 	})
 }
@@ -462,6 +514,7 @@ func (s *uiState) rail(c *gui.Context, narrow bool) {
 		for _, f := range s.folders {
 			s.folderRow(c, f, narrow)
 		}
+		s.outboxRow(c, narrow)
 		gui.Spacer(c)
 		if !narrow {
 			gui.Column(c).Gap(2).Padding(8).Children(func() {
@@ -656,6 +709,7 @@ func (s *uiState) folderRow(c *gui.Context, f store.Folder, narrow bool) {
 	})
 	if row.Clicked() {
 		s.pendingDelete = 0
+		s.showOutbox = false
 		s.selectFolder(f)
 	}
 }
@@ -682,9 +736,16 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		if s.searchApplied != "" {
 			title = "搜索：" + s.searchApplied
 		}
+		if s.showOutbox {
+			title = "发件箱"
+		}
 		gui.Row(c).FillWidth().Padding(14, 16, 8, 16).Gap(8).AlignItems(gui.Center).Children(func() {
 			gui.Text(c, title).FontSize(17).Bold().SingleLine()
-			gui.Text(c, fmt.Sprintf("%d 封", len(s.messages))).
+			count := len(s.messages)
+			if s.showOutbox {
+				count = len(s.outbox)
+			}
+			gui.Text(c, fmt.Sprintf("%d 封", count)).
 				FontSize(11).TextColor(t.TextMuted)
 		})
 		if s.searchApplied != "" {
@@ -693,6 +754,13 @@ func (s *uiState) listPane(c *gui.Context, narrow bool) {
 		if s.pendingDelete != 0 {
 			s.accountManagement(c)
 			return
+		}
+		if s.showOutbox {
+			s.outboxPane(c)
+			return
+		}
+		if s.isDraftsView() && len(s.drafts) > 0 {
+			s.draftRows(c)
 		}
 		messages := s.messages
 		if len(messages) == 0 {
@@ -899,10 +967,13 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 							m.AccountEmail)).FontSize(12).TextColor(t.TextMuted).SingleLine()
 					})
 					if components.Button(c, "↩ 回复", components.ButtonSecondary).Clicked() {
-						s.note = "回复在 P3 阶段"
+						s.openReply(m, false)
+					}
+					if components.Button(c, "全部回复", components.ButtonSecondary).Clicked() {
+						s.openReply(m, true)
 					}
 					if components.Button(c, "↪ 转发", components.ButtonSecondary).Clicked() {
-						s.note = "转发在 P3 阶段"
+						s.openForward(m)
 					}
 				})
 				if m.Message.RemoteImages {
