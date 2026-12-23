@@ -206,7 +206,7 @@ func (s *Service) ProcessPendingOps(ctx context.Context, accountID int64) error 
 	if err != nil {
 		return err
 	}
-	secret, err := s.store.Secret(accountID)
+	secret, err := s.credential(ctx, accountID)
 	if err != nil {
 		return err
 	}

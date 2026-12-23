@@ -101,7 +101,7 @@ func (s *Service) syncDraft(ctx context.Context, draft store.Draft) error {
 	if err != nil {
 		return err
 	}
-	secret, err := s.store.Secret(draft.AccountID)
+	secret, err := s.credential(ctx, draft.AccountID)
 	if err != nil {
 		return err
 	}
@@ -173,7 +173,7 @@ func (s *Service) DeleteDraft(ctx context.Context, id int64) error {
 	if draft.RemoteUID != 0 && draft.RemoteFolder != "" {
 		if sender, err := s.sender(); err == nil {
 			if account, err := s.store.GetAccount(draft.AccountID); err == nil {
-				if secret, err := s.store.Secret(draft.AccountID); err == nil {
+				if secret, err := s.credential(ctx, draft.AccountID); err == nil {
 					_ = sender.DeleteMessage(ctx, account.Settings, secret,
 						draft.RemoteFolder, draft.RemoteUID)
 				}
@@ -280,7 +280,7 @@ func (s *Service) processItem(ctx context.Context, item store.OutboxItem) {
 			"账号不存在", 0, item.SentAppended)
 		return
 	}
-	secret, err := s.store.Secret(item.AccountID)
+	secret, err := s.credential(ctx, item.AccountID)
 	if err != nil {
 		_ = s.store.FinishOutbox(item.ID, store.OutboxFailed, err.Error(), 0, item.SentAppended)
 		return

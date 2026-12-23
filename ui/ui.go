@@ -18,6 +18,7 @@ import (
 	onetheme "github.com/oneo-me/onevra/source/theme"
 
 	"github.com/learningdog1/mailprune/internal/app"
+	"github.com/learningdog1/mailprune/internal/config"
 	"github.com/learningdog1/mailprune/internal/mail"
 	"github.com/learningdog1/mailprune/internal/mailbox"
 	"github.com/learningdog1/mailprune/internal/store"
@@ -98,6 +99,8 @@ type uiState struct {
 	smtpSecurity  mail.Security
 	authKind      mail.AuthKind
 	busy          bool
+	oauthClientID string
+	notifyBanner  string
 	formErr       string
 	formOK        string
 	formFolders   []mail.Folder
@@ -107,6 +110,28 @@ func newUIState(a *app.App) *uiState {
 	s := &uiState{app: a, presetName: "Gmail", imapPort: "993", smtpPort: "465",
 		selectedSpec: mail.SpecialInbox}
 	s.applyPreset("Gmail")
+	// New-mail alerts: system notification (unless quiet hours) plus an
+	// in-window banner and the unread badge, always.
+	a.Mailbox.OnNotify = func(n mailbox.Notification) {
+		apply := func() {
+			s.notifyBanner = n.Title + " — " + n.Body
+			s.refresh()
+			if s.win != nil {
+				mygo.App.SetBadgeCount(s.totalUnread())
+			}
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+			if !n.Quiet {
+				_ = mygo.NewNotification(mygo.NotificationOptions{
+					ID:    fmt.Sprintf("mail-%d", n.AccountID),
+					Title: n.Title, Body: n.Body,
+				}).Show()
+			}
+		} else {
+			apply()
+		}
+	}
 	s.refresh()
 	return s
 }
@@ -423,6 +448,15 @@ func (s *uiState) view(c *gui.Context) {
 
 	gui.Column(c).FillWidth().FillHeight().Background(t.Background).Children(func() {
 		s.header(c)
+		if s.notifyBanner != "" {
+			gui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(gui.Center).
+				Background(t.Background.Mix(t.Accent, 0.14)).Children(func() {
+				gui.Text(c, "🔔 "+s.notifyBanner).FontSize(12).Grow(1).SingleLine()
+				if components.Button(c, "知道了", components.ButtonSecondary).Clicked() {
+					s.notifyBanner = ""
+				}
+			})
+		}
 		if s.showForm {
 			gui.Scroll(c).Grow(1).FillWidth().Children(func() {
 				gui.Column(c).FillWidth().Padding(20).Children(func() {
@@ -513,6 +547,13 @@ func (s *uiState) header(c *gui.Context) {
 		}
 		if components.Button(c, syncLabel, components.ButtonSecondary).Clicked() {
 			s.syncNow()
+		}
+		notifyLabel := "🔔 通知开"
+		if !s.app.Mailbox.NotifyPrefs.Enabled {
+			notifyLabel = "🔕 通知关"
+		}
+		if components.Button(c, notifyLabel, components.ButtonSecondary).Clicked() {
+			s.toggleNotifications()
 		}
 		themeLabel := "深色"
 		if s.dark {
@@ -662,6 +703,9 @@ func (s *uiState) switcher(c *gui.Context) {
 				status = "同步中…"
 			case mailbox.SyncFailed:
 				status = "同步失败"
+				if v.Status.NeedsReauth {
+					status = "OAuth 授权失效，需重新授权"
+				}
 			}
 			s.switcherRow(c, v.Account.ID, strings.ToUpper(name[:1]), v.Color,
 				v.Account.Settings.Email, status, v.Unread)
@@ -973,6 +1017,11 @@ func (s *uiState) accountManagement(c *gui.Context) {
 					gui.Text(c, "凭据 "+v.Account.SecretMask).FontSize(11).
 						TextColor(t.TextMuted).SingleLine()
 				})
+				if v.Status.NeedsReauth {
+					if components.Button(c, "重新授权", components.ButtonPrimary).Clicked() {
+						s.reauthorize(v.Account.ID)
+					}
+				}
 				if s.pendingDelete == v.Account.ID {
 					if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
 						_ = s.app.Mailbox.DeleteAccount(context.Background(), v.Account.ID)
@@ -1378,6 +1427,21 @@ func (s *uiState) accountForm(c *gui.Context) {
 			})
 		})
 
+		if kind, _ := s.preset(); s.app.Mailbox.OAuthSupported(kind) {
+			field(c, "OAuth client_id（自备，注册方法见 README）", func() {
+				components.TextBox(c, &s.oauthClientID, components.TextBoxOptions{}).
+					FillWidth().Placeholder("xxxx.apps.googleusercontent.com / 应用 ID")
+			})
+			oauthLabel := "OAuth 登录并保存"
+			if s.busy {
+				oauthLabel = "等待浏览器授权…"
+			}
+			if components.Button(c, oauthLabel, components.ButtonPrimary).Clicked() {
+				s.saveOAuthAccount()
+			}
+			gui.Text(c, "点后打开系统浏览器授权，完成后自动测试并保存；refresh token 加密存本机。").
+				FontSize(12).TextColor(t.TextMuted)
+		}
 		if s.formErr != "" {
 			gui.Text(c, s.formErr).TextColor(t.Danger)
 		}
@@ -1419,5 +1483,75 @@ func field(c *gui.Context, label string, build func()) {
 	gui.Column(c).Gap(4).Children(func() {
 		gui.Text(c, label).FontSize(13).Bold()
 		build()
+	})
+}
+
+// toggleNotifications flips the new-mail notification switch and
+// persists it to the config file.
+func (s *uiState) toggleNotifications() {
+	enabled := !s.app.Mailbox.NotifyPrefs.Enabled
+	s.app.Mailbox.NotifyPrefs.Enabled = enabled
+	_ = s.app.Cfg.Update(func(snap *config.Snapshot) {
+		snap.Notifications = &enabled
+	})
+	if enabled {
+		s.note = "新邮件通知已开启"
+	} else {
+		s.note = "新邮件通知已关闭（未读角标仍更新）"
+	}
+}
+
+// saveOAuthAccount runs the browser authorization flow for the form's
+// preset, then tests and saves like the password path.
+func (s *uiState) saveOAuthAccount() {
+	if s.busy {
+		return
+	}
+	s.busy, s.formErr, s.formOK = true, "", ""
+	input := s.input()
+	clientID := strings.TrimSpace(s.oauthClientID)
+	s.runAsync(func() {
+		account, result, err := s.app.Mailbox.AddOAuthAccount(
+			context.Background(), input, clientID)
+		apply := func() {
+			s.busy = false
+			if err != nil {
+				s.formErr = err.Error()
+				return
+			}
+			s.formFolders = result.Folders
+			s.formOK = "OAuth 账号已保存"
+			s.showForm = false
+			s.viewAccountID = account.ID
+			s.refresh()
+			s.syncNow()
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
+		}
+	})
+}
+
+// reauthorize re-runs OAuth for an account whose refresh token died,
+// reusing its stored client_id.
+func (s *uiState) reauthorize(accountID int64) {
+	s.runAsync(func() {
+		err := s.app.Mailbox.ReauthorizeOAuth(context.Background(), accountID, "")
+		apply := func() {
+			if err != nil {
+				s.note = "重新授权失败：" + err.Error()
+				return
+			}
+			s.note = "重新授权成功"
+			s.refresh()
+			s.syncNow()
+		}
+		if s.win != nil {
+			s.win.Update(apply)
+		} else {
+			apply()
+		}
 	})
 }

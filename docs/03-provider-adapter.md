@@ -39,3 +39,20 @@ ID 命令要求、标签即文件夹等。差异全部收敛在 `internal/provid
 - MIME 构建在 mailbox 层用 go-message（multipart、附件 base64、
   中文主题/文件名 RFC 2047/2231 编码）；发送副本不含 Bcc 头，
   已发送/草稿副本含 Bcc。
+
+## 6. P5 OAuth2 与通知
+
+- Gmail / Outlook 预设支持 OAuth2（`auth_kind=oauth2`）：授权码 + PKCE
+  （S256）+ 回环重定向（`127.0.0.1` 随机端口，state 校验，超时关闭），
+  系统浏览器打开授权页。client_id 由用户自备（桌面应用注册说明见 README），
+  不内置任何 client secret。
+- scope：Gmail `https://mail.google.com/`；Outlook
+  `https://outlook.office.com/IMAP.AccessAsUser.All`、
+  `https://outlook.office.com/SMTP.Send`、`offline_access`。
+- refresh token secretbox 加密落库（独立列），access token 只在内存缓存、
+  过期自动刷新、轮换的 refresh token 回写；刷新失败同步状态诚实报错并
+  提供「重新授权」，绝不静默降级为密码登录。
+- IMAP/SMTP 均走 SASL XOAUTH2（`user=<email>\x01auth=Bearer <token>\x01\x01`）；
+  授权端点、scope 等服务商私有语义只在 provider 包内。
+- 新邮件通知：同步发现收件箱新 UID 且非首次全量时通知（系统通知 +
+  未读角标 + 窗口内通知条）；可开关，勿扰时段内只更新角标不弹窗。

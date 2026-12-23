@@ -501,3 +501,52 @@ func TestOfflineOpsUI(t *testing.T) {
 		t.Fatalf("pending = %d, want 5", pending)
 	}
 }
+
+// TestOAuthEntryAndNotificationToggle: Gmail preset shows the OAuth
+// client_id entry, QQ does not; the header toggle flips and persists
+// the notification switch.
+func TestOAuthEntryAndNotificationToggle(t *testing.T) {
+	a, err := app.New(app.Options{DataDir: t.TempDir(), Tester: fakeTester{}, Syncer: fakeSyncer{}})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(a.Close)
+	state := newUIState(a)
+	tt := gui.NewTester(state.view, 1240, 820)
+	tt.Frame()
+	if err := tt.Click("添加账号"); err != nil {
+		t.Fatalf("open form: %v", err)
+	}
+	tt.Frame()
+	// Default preset is Gmail: OAuth entry visible.
+	for _, want := range []string{"OAuth client_id（自备，注册方法见 README）", "OAuth 登录并保存"} {
+		if !tt.HasText(want) {
+			t.Fatalf("gmail form missing %q; texts: %v", want, tt.Texts())
+		}
+	}
+	// QQ preset: no OAuth entry.
+	state.presetName = "QQ 邮箱"
+	state.applyPreset(state.presetName)
+	tt.Frame()
+	if tt.HasText("OAuth 登录并保存") {
+		t.Fatalf("qq form should not offer OAuth; texts: %v", tt.Texts())
+	}
+	// Notification toggle in the header.
+	if !a.Mailbox.NotifyPrefs.Enabled {
+		t.Fatal("notifications should default on")
+	}
+	if err := tt.Click("🔔 通知开"); err != nil {
+		t.Fatalf("toggle off: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.Mailbox.NotifyPrefs.Enabled || a.Cfg.Get().NotificationsEnabled() {
+		t.Fatal("toggle off did not persist")
+	}
+	if err := tt.Click("🔕 通知关"); err != nil {
+		t.Fatalf("toggle on: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !a.Mailbox.NotifyPrefs.Enabled || !a.Cfg.Get().NotificationsEnabled() {
+		t.Fatal("toggle on did not persist")
+	}
+}

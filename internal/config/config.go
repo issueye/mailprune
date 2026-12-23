@@ -12,10 +12,27 @@ import (
 // Snapshot is the effective configuration.
 type Snapshot struct {
 	LogLevel string `json:"logLevel"`
+	// Notifications enables new-mail system notifications (P5).
+	// Pointer so an absent field means the default (on), while an
+	// explicit false in the file is honored.
+	Notifications *bool `json:"notifications,omitempty"`
+	// QuietHours silences notification popups (badge still updates)
+	// between QuietStart and QuietEnd local hours, e.g. 22 → 8.
+	QuietHours bool `json:"quietHours,omitempty"`
+	QuietStart int  `json:"quietStart,omitempty"`
+	QuietEnd   int  `json:"quietEnd,omitempty"`
 }
 
 // Defaults returns the built-in configuration.
-func Defaults() Snapshot { return Snapshot{LogLevel: "info"} }
+func Defaults() Snapshot {
+	on := true
+	return Snapshot{LogLevel: "info", Notifications: &on, QuietStart: 22, QuietEnd: 8}
+}
+
+// NotificationsEnabled reports the effective notification switch.
+func (s Snapshot) NotificationsEnabled() bool {
+	return s.Notifications == nil || *s.Notifications
+}
 
 // Store owns the config file.
 type Store struct {
@@ -37,6 +54,13 @@ func Open(path string) (*Store, error) {
 		}
 		if file.LogLevel != "" {
 			s.snap.LogLevel = file.LogLevel
+		}
+		if file.Notifications != nil {
+			s.snap.Notifications = file.Notifications
+		}
+		s.snap.QuietHours = file.QuietHours
+		if file.QuietStart != 0 || file.QuietEnd != 0 {
+			s.snap.QuietStart, s.snap.QuietEnd = file.QuietStart, file.QuietEnd
 		}
 	case os.IsNotExist(err):
 		if err := s.write(); err != nil {
@@ -74,4 +98,12 @@ func (s *Store) write() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// Update mutates the snapshot and persists it atomically.
+func (s *Store) Update(fn func(*Snapshot)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.snap)
+	return s.write()
 }

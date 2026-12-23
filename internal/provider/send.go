@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-sasl"
@@ -90,18 +91,28 @@ func (g *Generic) dialSMTP(ctx context.Context, settings mail.Settings, secret s
 	client.CommandTimeout = s.remaining()
 	_, advertised := client.Extension("AUTH")
 	var auth sasl.Client
-	switch chooseAuthMechanism(advertised) {
-	case "PLAIN":
-		auth = sasl.NewPlainClient("", settings.Email, secret)
-	case "LOGIN":
-		auth = sasl.NewLoginClient(settings.Email, secret)
-	default:
-		_ = client.Close()
-		s.close()
-		if advertised == "" {
-			return nil, nil, fmt.Errorf("SMTP 服务器未宣告 AUTH，无法登录")
+	if settings.AuthKind == mail.AuthOAuth2 {
+		// secret carries the access token on the OAuth path.
+		if !strings.Contains(strings.ToUpper(advertised), "XOAUTH2") {
+			_ = client.Close()
+			s.close()
+			return nil, nil, fmt.Errorf("SMTP 服务器未宣告 XOAUTH2，无法 OAuth 登录")
 		}
-		return nil, nil, fmt.Errorf("SMTP 服务器只支持不支持的认证方式: %s", advertised)
+		auth = &xoauth2Client{email: settings.Email, token: secret}
+	} else {
+		switch chooseAuthMechanism(advertised) {
+		case "PLAIN":
+			auth = sasl.NewPlainClient("", settings.Email, secret)
+		case "LOGIN":
+			auth = sasl.NewLoginClient(settings.Email, secret)
+		default:
+			_ = client.Close()
+			s.close()
+			if advertised == "" {
+				return nil, nil, fmt.Errorf("SMTP 服务器未宣告 AUTH，无法登录")
+			}
+			return nil, nil, fmt.Errorf("SMTP 服务器只支持不支持的认证方式: %s", advertised)
+		}
 	}
 	if err := client.Auth(auth); err != nil {
 		_ = client.Close()

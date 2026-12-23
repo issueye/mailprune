@@ -26,6 +26,8 @@ type SyncStatus struct {
 	State      SyncState
 	LastSyncAt int64
 	Err        string
+	// NeedsReauth: OAuth refresh failed; UI offers re-authorization.
+	NeedsReauth bool
 }
 
 // AccountView is an account plus the display facts the switcher needs:
@@ -110,7 +112,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 	if err != nil {
 		return err
 	}
-	secret, err := s.store.Secret(accountID)
+	secret, err := s.credential(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -143,6 +145,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID int64) error {
 		}
 	}
 	s.setStatus(accountID, SyncStatus{State: SyncOK, LastSyncAt: time.Now().UnixMilli()})
+	s.notifyNewMail(account, cursors, result)
 	s.log.Info("Sync ok", map[string]any{"email": account.Settings.Email, "folders": len(result.Folders)})
 	// Progressive body fetch: envelope sync is already committed and
 	// reported ok; bodies backfill newest-first within this round.
@@ -241,7 +244,7 @@ func (s *Service) worker(ctx context.Context, accountID int64) {
 		if err != nil {
 			return // account deleted
 		}
-		secret, err := s.store.Secret(accountID)
+		secret, err := s.credential(ctx, accountID)
 		if err != nil {
 			return
 		}

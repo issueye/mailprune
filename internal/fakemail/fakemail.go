@@ -106,6 +106,11 @@ type IMAP struct {
 	addr string
 	User string
 	Pass string
+	// OAuthToken, when set, is the only XOAUTH2 bearer token accepted
+	// (for User). Empty rejects XOAUTH2.
+	OAuthToken string
+	// AuthUsed records the last auth mechanism ("LOGIN"/"XOAUTH2").
+	AuthUsed string
 	// NoMove drops the MOVE capability so clients exercise the
 	// COPY + STORE + EXPUNGE fallback.
 	NoMove   bool
@@ -214,9 +219,9 @@ func (f *IMAP) serve(conn net.Conn) {
 		_, _ = fmt.Fprintf(w, format+"\r\n", args...)
 		_ = w.Flush()
 	}
-	caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID"
+	caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID AUTH=XOAUTH2"
 	if f.NoMove {
-		caps = "IMAP4rev1 IDLE UIDPLUS ID"
+		caps = "IMAP4rev1 IDLE UIDPLUS ID AUTH=XOAUTH2"
 	}
 	send("* OK [CAPABILITY %s] fake ready", caps)
 	selected := ""
@@ -237,9 +242,9 @@ func (f *IMAP) serve(conn net.Conn) {
 		}
 		switch verb {
 		case "CAPABILITY":
-			caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID"
+			caps := "IMAP4rev1 IDLE UIDPLUS MOVE ID AUTH=XOAUTH2"
 			if f.NoMove {
-				caps = "IMAP4rev1 IDLE UIDPLUS ID"
+				caps = "IMAP4rev1 IDLE UIDPLUS ID AUTH=XOAUTH2"
 			}
 			if f.startTLS {
 				caps += " STARTTLS LOGINDISABLED"
@@ -255,8 +260,43 @@ func (f *IMAP) serve(conn net.Conn) {
 			conn = tlsConn
 			r = bufio.NewReader(conn)
 			w = bufio.NewWriter(conn)
+		case "AUTHENTICATE":
+			// AUTHENTICATE XOAUTH2 [initial-response]
+			fields := strings.Fields(rest)
+			initial := ""
+			if len(fields) > 1 {
+				initial = fields[1]
+			}
+			if len(fields) == 0 || !strings.EqualFold(fields[0], "XOAUTH2") {
+				send("%s NO unsupported mechanism", tag)
+				continue
+			}
+			if initial == "" {
+				send("+ ")
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				initial = strings.TrimSpace(line)
+			}
+			raw, _ := base64.StdEncoding.DecodeString(initial)
+			f.mu.Lock()
+			f.AuthUsed = "XOAUTH2"
+			ok := f.OAuthToken != "" &&
+				string(raw) == "user="+f.User+"\x01auth=Bearer "+f.OAuthToken+"\x01\x01"
+			f.mu.Unlock()
+			if ok {
+				send("%s OK authenticate done", tag)
+			} else {
+				send("+ eyJzdGF0dXMiOiI0MDEifQ==")
+				_, _ = r.ReadString('\n')
+				send("%s NO [AUTHENTICATIONFAILED] bad token", tag)
+			}
 		case "LOGIN":
 			user, pass := parseLogin(rest)
+			f.mu.Lock()
+			f.AuthUsed = "LOGIN"
+			f.mu.Unlock()
 			if user == f.User && pass == f.Pass {
 				send("%s OK login done", tag)
 			} else {
@@ -912,12 +952,14 @@ func envelopeOf(raw string) string {
 // ---- fake SMTP ----
 
 type SMTP struct {
-	addr     string
-	User     string
-	Pass     string
-	mechs    string // AUTH advertisement, e.g. "LOGIN" or "PLAIN LOGIN"
-	startTLS bool
-	tlsCfg   *tls.Config
+	addr string
+	User string
+	Pass string
+	// OAuthToken, when set, is the only XOAUTH2 bearer token accepted.
+	OAuthToken string
+	mechs      string // AUTH advertisement, e.g. "LOGIN" or "PLAIN LOGIN"
+	startTLS   bool
+	tlsCfg     *tls.Config
 
 	mu       sync.Mutex
 	AuthUsed string
@@ -1016,6 +1058,14 @@ func (f *SMTP) serve(conn net.Conn) {
 				raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(initial))
 				parts := strings.Split(string(raw), "\x00")
 				ok = len(parts) == 3 && parts[1] == f.User && parts[2] == f.Pass
+			case "XOAUTH2":
+				raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(initial))
+				ok = f.OAuthToken != "" &&
+					string(raw) == "user="+f.User+"\x01auth=Bearer "+f.OAuthToken+"\x01\x01"
+				if !ok {
+					send("334 eyJzdGF0dXMiOiI0MDEifQ==")
+					_, _ = r.ReadString('\n')
+				}
 			case "LOGIN":
 				// go-sasl sends the username as initial response; the
 				// classic two-challenge flow has none. Support both.

@@ -19,7 +19,8 @@ type AuthKind string
 const (
 	AuthPassword    AuthKind = "password"
 	AuthAppPassword AuthKind = "app_password"
-	// AuthOAuth2 is reserved for the OAuth phase; not usable yet.
+	// AuthOAuth2 authenticates with an OAuth2 access token (XOAUTH2);
+	// the refresh token is stored encrypted, never in Settings.
 	AuthOAuth2 AuthKind = "oauth2"
 )
 
@@ -35,6 +36,9 @@ type Settings struct {
 	SMTPPort     int
 	SMTPSecurity Security
 	AuthKind     AuthKind
+	// OAuthClientID is the user-registered desktop app id (not a
+	// secret); only set when AuthKind is AuthOAuth2.
+	OAuthClientID string
 }
 
 // SpecialUse classifies a folder's role, provider-neutrally.

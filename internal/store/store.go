@@ -229,6 +229,11 @@ var migrations = []string{
 		updated_at INTEGER NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_pending_ops_account ON pending_ops(account_id, state, id)`,
+	// v6: OAuth2 (P5). client_id is not a secret; the refresh token is
+	// secretbox-encrypted in its own column. secret_encrypted stays
+	// empty for OAuth accounts.
+	`ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE accounts ADD COLUMN oauth_refresh_encrypted TEXT NOT NULL DEFAULT ''`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -282,7 +287,7 @@ func (s *Store) Close() {
 
 const accountColumns = `id, email, display_name, provider_kind,
 	imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security,
-	auth_kind, secret_encrypted, enabled, created_at, updated_at`
+	auth_kind, secret_encrypted, enabled, created_at, updated_at, oauth_client_id`
 
 func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Account, error) {
 	var a Account
@@ -291,7 +296,8 @@ func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Accou
 	err := row.Scan(&a.ID, &a.Settings.Email, &a.Settings.DisplayName, &a.Settings.ProviderKind,
 		&a.Settings.IMAPHost, &a.Settings.IMAPPort, &a.Settings.IMAPSecurity,
 		&a.Settings.SMTPHost, &a.Settings.SMTPPort, &a.Settings.SMTPSecurity,
-		&a.Settings.AuthKind, &encrypted, &enabled, &a.CreatedAt, &a.UpdatedAt)
+		&a.Settings.AuthKind, &encrypted, &enabled, &a.CreatedAt, &a.UpdatedAt,
+		&a.Settings.OAuthClientID)
 	if err != nil {
 		return Account{}, err
 	}
@@ -300,6 +306,9 @@ func scanAccount(row interface{ Scan(...any) error }, box *secretbox.Box) (Accou
 		if plain, err := box.Decrypt(encrypted); err == nil {
 			a.SecretMask = secretbox.Mask(plain)
 		}
+	}
+	if a.Settings.AuthKind == mail.AuthOAuth2 && a.SecretMask == "" {
+		a.SecretMask = "OAuth"
 	}
 	return a, nil
 }
@@ -314,12 +323,12 @@ func (s *Store) CreateAccount(settings mail.Settings, secret string) (Account, e
 	res, err := s.db.Exec(`INSERT INTO accounts
 		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
 		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
-		 created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		 created_at, updated_at, oauth_client_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
 		settings.Email, settings.DisplayName, settings.ProviderKind,
 		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
 		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
-		settings.AuthKind, encrypted, now, now)
+		settings.AuthKind, encrypted, now, now, settings.OAuthClientID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)
@@ -421,4 +430,62 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// CreateOAuthAccount inserts an OAuth2 account: no password secret, the
+// refresh token encrypted in its own column.
+func (s *Store) CreateOAuthAccount(settings mail.Settings, refreshToken string) (Account, error) {
+	encrypted, err := s.box.Encrypt(refreshToken)
+	if err != nil {
+		return Account{}, err
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`INSERT INTO accounts
+		(email, display_name, provider_kind, imap_host, imap_port, imap_security,
+		 smtp_host, smtp_port, smtp_security, auth_kind, secret_encrypted, enabled,
+		 created_at, updated_at, oauth_client_id, oauth_refresh_encrypted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?)`,
+		settings.Email, settings.DisplayName, settings.ProviderKind,
+		settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity,
+		settings.SMTPHost, settings.SMTPPort, settings.SMTPSecurity,
+		settings.AuthKind, now, now, settings.OAuthClientID, encrypted)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return Account{}, fmt.Errorf("store: account %s already exists", settings.Email)
+		}
+		return Account{}, fmt.Errorf("store: create oauth account: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.GetAccount(id)
+}
+
+// OAuthRefresh returns the decrypted refresh token for the token path
+// alone. Callers must never log or display it.
+func (s *Store) OAuthRefresh(id int64) (string, error) {
+	var encrypted string
+	err := s.db.QueryRow(`SELECT oauth_refresh_encrypted FROM accounts WHERE id=?`, id).Scan(&encrypted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if encrypted == "" {
+		return "", fmt.Errorf("store: account %d has no oauth refresh token", id)
+	}
+	return s.box.Decrypt(encrypted)
+}
+
+// SetOAuthRefresh stores a rotated (or re-authorized) refresh token,
+// optionally updating the client_id at the same time.
+func (s *Store) SetOAuthRefresh(id int64, clientID, refreshToken string) error {
+	encrypted, err := s.box.Encrypt(refreshToken)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE accounts SET oauth_refresh_encrypted=?,
+		oauth_client_id=CASE WHEN ? != '' THEN ? ELSE oauth_client_id END,
+		updated_at=? WHERE id=?`,
+		encrypted, clientID, clientID, time.Now().UnixMilli(), id)
+	return err
 }

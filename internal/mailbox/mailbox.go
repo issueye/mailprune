@@ -32,10 +32,18 @@ type Service struct {
 	// Operator overrides the write-back adapter; nil derives it from
 	// the syncer when it implements provider.Operator.
 	Operator provider.Operator
+	// OAuth overrides the authorization flow (tests inject fake
+	// endpoints); nil uses the real provider endpoints.
+	OAuth *provider.OAuthFlow
+	// NotifyPrefs gates new-mail notifications; OnNotify presents one
+	// (system notification + banner) and must not block.
+	NotifyPrefs NotifyPrefs
+	OnNotify    func(Notification)
 
 	mu           sync.Mutex
 	opsMu        sync.Mutex // serializes pending-op replay (kick vs worker)
 	statuses     map[int64]SyncStatus
+	tokens       map[int64]tokenCacheEntry
 	engineCtx    context.Context
 	engineCancel context.CancelFunc
 	workers      map[int64]bool
@@ -47,7 +55,8 @@ func New(st *store.Store, tester provider.Tester, syncer provider.Syncer, log *l
 		log = logging.Discard()
 	}
 	return &Service{store: st, tester: tester, syncer: syncer, log: log,
-		statuses: map[int64]SyncStatus{}}
+		NotifyPrefs: NotifyPrefs{Enabled: true, QuietStart: 22, QuietEnd: 8},
+		statuses:    map[int64]SyncStatus{}, tokens: map[int64]tokenCacheEntry{}}
 }
 
 // Presets returns the service presets for the add-account form.

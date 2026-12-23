@@ -6,3 +6,4 @@
 /mailprune
 /mail-desktop
 *.exe
+/dist/

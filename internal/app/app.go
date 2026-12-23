@@ -65,6 +65,11 @@ func New(opts Options) (*App, error) {
 	}
 	service := mailbox.New(st, tester, syncer, log)
 	service.AttachmentsDir = dirs.Attachments
+	snap := cfg.Get()
+	service.NotifyPrefs = mailbox.NotifyPrefs{
+		Enabled: snap.NotificationsEnabled(), QuietHours: snap.QuietHours,
+		QuietStart: snap.QuietStart, QuietEnd: snap.QuietEnd,
+	}
 	return &App{
 		Cfg:     cfg,
 		Store:   st,

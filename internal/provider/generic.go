@@ -154,7 +154,13 @@ func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, s
 	} else {
 		client = imapclient.New(s.conn, opts)
 	}
-	if err := client.Login(settings.Email, secret).Wait(); err != nil {
+	if settings.AuthKind == mail.AuthOAuth2 {
+		// secret carries the access token on the OAuth path.
+		err = client.Authenticate(&xoauth2Client{email: settings.Email, token: secret})
+	} else {
+		err = client.Login(settings.Email, secret).Wait()
+	}
+	if err != nil {
 		_ = client.Close()
 		s.close()
 		return nil, nil, fmt.Errorf("IMAP 登录失败: %w", err)

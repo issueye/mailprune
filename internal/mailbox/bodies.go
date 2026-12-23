@@ -55,7 +55,7 @@ func (s *Service) fetchBody(ctx context.Context, accountID int64, ref store.Body
 	if err != nil {
 		return err
 	}
-	secret, err := s.store.Secret(accountID)
+	secret, err := s.credential(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID int64) (s
 	if err != nil {
 		return store.Attachment{}, err
 	}
-	secret, err := s.store.Secret(message.AccountID)
+	secret, err := s.credential(ctx, message.AccountID)
 	if err != nil {
 		return store.Attachment{}, err
 	}
