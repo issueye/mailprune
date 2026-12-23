@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/learningdog1/mailprune/internal/logging"
 	"github.com/learningdog1/mailprune/internal/mail"
@@ -17,15 +19,26 @@ import (
 type Service struct {
 	store  *store.Store
 	tester provider.Tester
+	syncer provider.Syncer
 	log    *logging.Logger
+
+	// PollInterval is the IDLE fallback / watch restart cadence.
+	PollInterval time.Duration
+
+	mu           sync.Mutex
+	statuses     map[int64]SyncStatus
+	engineCtx    context.Context
+	engineCancel context.CancelFunc
+	workers      map[int64]bool
 }
 
-// New wires the service.
-func New(st *store.Store, tester provider.Tester, log *logging.Logger) *Service {
+// New wires the service. syncer may be nil (tests of account lifecycle).
+func New(st *store.Store, tester provider.Tester, syncer provider.Syncer, log *logging.Logger) *Service {
 	if log == nil {
 		log = logging.Discard()
 	}
-	return &Service{store: st, tester: tester, log: log}
+	return &Service{store: st, tester: tester, syncer: syncer, log: log,
+		statuses: map[int64]SyncStatus{}}
 }
 
 // Presets returns the service presets for the add-account form.
@@ -136,6 +149,7 @@ func (s *Service) AddAccount(ctx context.Context, input AccountInput) (store.Acc
 		return store.Account{}, TestResult{}, err
 	}
 	s.log.Info("Account added", map[string]any{"email": account.Settings.Email, "folders": len(result.Folders)})
+	s.ensureWorker(account.ID)
 	return account, result, nil
 }
 

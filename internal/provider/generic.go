@@ -65,7 +65,18 @@ type session struct {
 }
 
 func (g *Generic) dial(ctx context.Context, host string, port int, security mail.Security) (*session, error) {
-	ctx, cancel := context.WithTimeout(ctx, g.timeout())
+	return g.dialBounded(ctx, host, port, security, true)
+}
+
+// dialBounded with bounded=false leaves the session open-ended (IDLE
+// watch): only the caller's context ends it.
+func (g *Generic) dialBounded(ctx context.Context, host string, port int, security mail.Security, bounded bool) (*session, error) {
+	var cancel context.CancelFunc
+	if bounded {
+		ctx, cancel = context.WithTimeout(ctx, g.timeout())
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -119,7 +130,11 @@ func (s *session) remaining() time.Duration {
 // dialIMAP opens and logs in an IMAP session. The caller closes the
 // returned session (which closes the connection).
 func (g *Generic) dialIMAP(ctx context.Context, settings mail.Settings, secret string, unilateral *imapclient.UnilateralDataHandler) (*imapclient.Client, *session, error) {
-	s, err := g.dial(ctx, settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity)
+	return g.dialIMAPBounded(ctx, settings, secret, unilateral, true)
+}
+
+func (g *Generic) dialIMAPBounded(ctx context.Context, settings mail.Settings, secret string, unilateral *imapclient.UnilateralDataHandler, bounded bool) (*imapclient.Client, *session, error) {
+	s, err := g.dialBounded(ctx, settings.IMAPHost, settings.IMAPPort, settings.IMAPSecurity, bounded)
 	if err != nil {
 		return nil, nil, fmt.Errorf("IMAP 连接失败: %w", err)
 	}

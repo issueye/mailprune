@@ -40,7 +40,7 @@ func newService(t *testing.T, tester *fakeTester) *Service {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
-	return New(st, tester, logging.Discard())
+	return New(st, tester, nil, logging.Discard())
 }
 
 func TestAddAccountTestsBeforeSave(t *testing.T) {

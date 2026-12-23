@@ -37,3 +37,16 @@ uid_validity 变化整夹重同步；正文与附件分离，附件按需下载�
 保存账号前必须先测：IMAP TLS 登录 + LIST 文件夹（特殊文件夹按
 SPECIAL-USE 属性优先、名称兜底映射为 inbox/sent/drafts/trash/junk/archive），
 SMTP TLS + AUTH 校验。任一失败不保存，错误原样呈现给用户（不含凭据）。
+
+## 同步引擎（P1 落地）
+
+- `provider.Syncer`：LIST 后逐文件夹 EXAMINE，全量 present-UID+标志对账
+  （删除 = present 中消失，标志以服务器为准），仅新 UID 拉
+  ENVELOPE+BODY.PEEK[]；UIDValidity 变化全量重拉，首次同步每夹上限
+  最新 500 封。HTML 同步时转纯文本，远程图片只标记不加载，附件只记元数据。
+- `mailbox` 引擎：每账号一个 worker，同步后 IDLE 等待，IDLE 不支持或
+  断开则轮询兜底（默认 1 分钟）；状态 never/syncing/ok/failed 诚实呈现，
+  失败不谎报已同步。store 以事务对账（upsert 新邮件、刷标志、删消失 UID）。
+- UI 三栏按 `docs/06-ui-design.md`：账号切换器（统一收件箱+色标）、
+  文件夹、邮件列表（统一视图色条+域名尾标）、详情（真实地址/收至标签/
+  远程图片拦截横幅/附件占位），窄窗折叠图标栏+详情覆盖。

@@ -19,6 +19,7 @@ import (
 type Options struct {
 	DataDir string
 	Tester  provider.Tester
+	Syncer  provider.Syncer
 }
 
 // App owns everything the process needs while it runs.
@@ -53,14 +54,19 @@ func New(opts Options) (*App, error) {
 		log.Close()
 		return nil, err
 	}
+	generic := provider.NewGeneric()
 	tester := opts.Tester
 	if tester == nil {
-		tester = provider.NewGeneric()
+		tester = generic
+	}
+	syncer := opts.Syncer
+	if syncer == nil {
+		syncer = generic
 	}
 	return &App{
 		Cfg:     cfg,
 		Store:   st,
-		Mailbox: mailbox.New(st, tester, log),
+		Mailbox: mailbox.New(st, tester, syncer, log),
 		Log:     log,
 		Dirs:    dirs,
 	}, nil
@@ -68,6 +74,7 @@ func New(opts Options) (*App, error) {
 
 // Close releases the store and the logger.
 func (a *App) Close() {
+	a.Mailbox.Stop()
 	a.Store.Close()
 	a.Log.Close()
 }

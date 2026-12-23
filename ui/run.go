@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 
@@ -25,12 +26,13 @@ func Run() error {
 	}
 	defer a.Close()
 
+	a.Mailbox.Start(context.Background())
 	state := newUIState(a)
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:     "MailPrune",
-			Width:     980,
-			Height:    760,
+			Width:     1240,
+			Height:    820,
 			MinWidth:  720,
 			MinHeight: 560,
 			Content:   gui.View(state.view),

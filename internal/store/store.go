@@ -53,7 +53,7 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 
 // OpenMemory is the test store.
 func OpenMemory(box *secretbox.Box) (*Store, error) {
-	db, err := sql.Open("sqlite", ":memory:")
+	db, err := sql.Open("sqlite", "file::memory:?_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +88,44 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	)`,
+	// v2: folders + messages (P1 sync & reading).
+	`CREATE TABLE IF NOT EXISTS folders (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		delimiter TEXT NOT NULL DEFAULT '',
+		special TEXT NOT NULL DEFAULT '',
+		selectable INTEGER NOT NULL DEFAULT 1,
+		uid_validity INTEGER NOT NULL DEFAULT 0,
+		uid_next INTEGER NOT NULL DEFAULT 0,
+		last_sync_at INTEGER NOT NULL DEFAULT 0,
+		sync_state TEXT NOT NULL DEFAULT 'never',
+		sync_error TEXT NOT NULL DEFAULT '',
+		UNIQUE(account_id, name)
+	);
+	CREATE TABLE IF NOT EXISTS messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+		uid INTEGER NOT NULL,
+		message_id TEXT NOT NULL DEFAULT '',
+		subject TEXT NOT NULL DEFAULT '',
+		from_name TEXT NOT NULL DEFAULT '',
+		from_addr TEXT NOT NULL DEFAULT '',
+		to_addrs TEXT NOT NULL DEFAULT '',
+		date_ms INTEGER NOT NULL DEFAULT 0,
+		snippet TEXT NOT NULL DEFAULT '',
+		body_text TEXT NOT NULL DEFAULT '',
+		remote_images INTEGER NOT NULL DEFAULT 0,
+		seen INTEGER NOT NULL DEFAULT 0,
+		flagged INTEGER NOT NULL DEFAULT 0,
+		has_attachments INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT 0,
+		attachments_json TEXT NOT NULL DEFAULT '[]',
+		UNIQUE(folder_id, uid)
+	);
+	CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder_id, date_ms DESC);
+	CREATE INDEX IF NOT EXISTS idx_messages_account_date ON messages(account_id, date_ms DESC)`,
 }
 
 // SchemaVersion returns the database user_version after migration.
@@ -112,9 +150,14 @@ func (s *Store) Migrate() error {
 		if err != nil {
 			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
 		}
-		if _, err := tx.Exec(migrations[v]); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+		for _, stmt := range strings.Split(migrations[v], ";\n") {
+			if strings.TrimSpace(stmt) == "" {
+				continue
+			}
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("store: migrate v%d: %w", v+1, err)
+			}
 		}
 		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
 			_ = tx.Rollback()

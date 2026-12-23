@@ -58,3 +58,62 @@ type Folder struct {
 	// Selectable is false for container-only folders (\Noselect).
 	Selectable bool
 }
+
+// Attachment is one attachment's metadata. Bodies are fetched on demand
+// in a later phase; sync only records what exists.
+type Attachment struct {
+	Filename string
+	MimeType string
+	Size     int64
+}
+
+// Message is one synced message: envelope, flags and the plain-text body
+// (HTML is converted to text at sync time; remote images are never
+// loaded, only flagged so the UI can say they were blocked).
+type Message struct {
+	UID            uint32
+	MessageID      string
+	Subject        string
+	FromName       string
+	FromAddr       string
+	ToAddrs        string
+	DateUnixMilli  int64
+	Snippet        string
+	BodyText       string
+	RemoteImages   bool
+	Seen           bool
+	Flagged        bool
+	HasAttachments bool
+	Size           int64
+	Attachments    []Attachment
+}
+
+// FlagState is the current flag truth for one present message, used to
+// reconcile flags and deletions without refetching bodies.
+type FlagState struct {
+	UID     uint32
+	Seen    bool
+	Flagged bool
+}
+
+// FolderCursor is what the store already knows about a folder, so sync
+// fetches only newer UIDs. A UIDValidity change invalidates the cursor.
+type FolderCursor struct {
+	UIDValidity uint32
+	MaxUID      uint32
+}
+
+// FolderSync is one folder's sync outcome: the full present-UID flag
+// set (deletions are UIDs missing from it) plus newly fetched messages.
+type FolderSync struct {
+	Folder      Folder
+	UIDValidity uint32
+	UIDNext     uint32
+	Present     []FlagState
+	New         []Message
+}
+
+// SyncResult is one account's whole sync outcome.
+type SyncResult struct {
+	Folders []FolderSync
+}
