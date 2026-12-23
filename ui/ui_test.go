@@ -477,6 +477,10 @@ func TestOfflineOpsUI(t *testing.T) {
 	if !tt.HasText("已选 2 封") {
 		t.Fatalf("bulk count missing; texts: %v", tt.Texts())
 	}
+	if err := tt.Click("批量操作"); err != nil {
+		t.Fatalf("bulk menu: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
 	if err := tt.Click("归档所选"); err != nil {
 		t.Fatalf("bulk archive: %v; texts: %v", err, tt.Texts())
 	}
@@ -495,6 +499,10 @@ func TestOfflineOpsUI(t *testing.T) {
 	tt.Frame()
 	if err := tt.Click("第一封"); err != nil {
 		t.Fatalf("reselect: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("detail menu: %v; texts: %v", err, tt.Texts())
 	}
 	tt.Frame()
 	if err := tt.Click("删除"); err != nil {
@@ -546,6 +554,10 @@ func TestOAuthEntryAndNotificationToggle(t *testing.T) {
 	if !a.Mailbox.NotifyPrefs.Enabled {
 		t.Fatal("notifications should default on")
 	}
+	if err := tt.Click("更多设置"); err != nil {
+		t.Fatalf("settings menu: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
 	if err := tt.Click("通知开"); err != nil {
 		t.Fatalf("toggle off: %v; texts: %v", err, tt.Texts())
 	}
@@ -553,6 +565,10 @@ func TestOAuthEntryAndNotificationToggle(t *testing.T) {
 	if a.Mailbox.NotifyPrefs.Enabled || a.Cfg.Get().NotificationsEnabled() {
 		t.Fatal("toggle off did not persist")
 	}
+	if err := tt.Click("更多设置"); err != nil {
+		t.Fatalf("settings menu 2: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
 	if err := tt.Click("通知关"); err != nil {
 		t.Fatalf("toggle on: %v; texts: %v", err, tt.Texts())
 	}

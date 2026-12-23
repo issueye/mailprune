@@ -26,6 +26,15 @@ type Snapshot struct {
 	// ListWidth is the message-list pane width in DIPs (draggable
 	// divider, P10); 0 means the default.
 	ListWidth int `json:"listWidth,omitempty"`
+	// CloseToTray keeps the app running in the system tray when the
+	// window closes (P11). Pointer: absent means on.
+	CloseToTray *bool `json:"closeToTray,omitempty"`
+}
+
+// CloseToTrayEnabled reports the effective close-to-tray switch
+// (default on; quitting is explicit from the tray menu).
+func (s Snapshot) CloseToTrayEnabled() bool {
+	return s.CloseToTray == nil || *s.CloseToTray
 }
 
 // Defaults returns the built-in configuration.
@@ -79,6 +88,9 @@ func Open(path string) (*Store, error) {
 		}
 		if file.ListWidth != 0 {
 			s.snap.ListWidth = file.ListWidth
+		}
+		if file.CloseToTray != nil {
+			s.snap.CloseToTray = file.CloseToTray
 		}
 	case os.IsNotExist(err):
 		if err := s.write(); err != nil {

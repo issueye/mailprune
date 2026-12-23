@@ -319,6 +319,11 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		PRIMARY KEY (account_id, folder_name, uid)
 	)`,
+	// v10: WebView body rendering (P11). text_html keeps the raw
+	// HTML part beside the plain text; body_version 2 makes bodies
+	// stored before HTML capture refetch progressively and on open
+	// (old text stays readable until replaced).
+	`ALTER TABLE message_bodies ADD COLUMN text_html TEXT NOT NULL DEFAULT ''`,
 }
 
 // SchemaVersion returns the database user_version after migration.

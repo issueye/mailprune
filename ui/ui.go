@@ -49,6 +49,20 @@ type uiState struct {
 	// Move-to dropdown choices (folder names), detail + bulk.
 	moveChoice     string
 	bulkMoveChoice string
+	showMovePicker bool
+	showBulkMove   bool
+	// WebView body rendering (P11); nil in tests / when the system
+	// webview is unavailable, then the plain-text view shows.
+	mailView       *mygo.WebView
+	mailRulesBlock *mygo.ContentRules
+	mailRulesAllow *mygo.ContentRules
+	mailViewKey    string
+	plainText      bool
+	// Tray (P11): created in run.go; quitting bypasses close-to-tray.
+	tray           *mygo.Tray
+	trayUnreadItem *mygo.MenuItem
+	quitting       bool
+	closeToTray    bool
 	folders        []mailbox.Folder
 	selectedSpec   mail.SpecialUse
 	selectedFold   int64
@@ -143,6 +157,7 @@ func newUIState(a *app.App) *uiState {
 		s.listWidth = clampListWidth(float32(w))
 	}
 	s.listWidthSaved = s.listWidth
+	s.closeToTray = a.Cfg.Get().CloseToTrayEnabled()
 	s.applyPreset("Gmail")
 	// New-mail alerts: system notification (unless quiet hours) plus an
 	// in-window banner and the unread badge, always.
@@ -657,10 +672,17 @@ func (s *uiState) view(c *gui.Context) {
 	})
 }
 
+// header is the self-drawn title bar (frameless window, P11):
+// logo/title, search, sync, compose, overflow menu and window
+// controls on one draggable row; double-click toggles maximize.
 func (s *uiState) header(c *gui.Context) {
 	t := c.Theme()
-	gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(10).Padding(10, 14).Wrap().
-		Background(t.Surface).Children(func() {
+	row := gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(10).Padding(8, 8, 8, 14).
+		Background(t.Surface).DragWindow()
+	if row.WindowDoubleClicked() && s.win != nil {
+		s.win.ToggleMaximize()
+	}
+	row.Children(func() {
 		gui.Box(c).Size(28, 28).Radius(8).Center().Background(t.Accent).Children(func() {
 			gui.Text(c, "M").Bold().TextColor(t.AccentText)
 		})
@@ -698,27 +720,6 @@ func (s *uiState) header(c *gui.Context) {
 		if iconButton(c, iconSync, syncLabel, components.ButtonSecondary).Clicked() {
 			s.syncNow()
 		}
-		notifyIcon, notifyLabel := iconBell, "通知开"
-		if !s.app.Mailbox.NotifyPrefs.Enabled {
-			notifyIcon, notifyLabel = iconBellOff, "通知关"
-		}
-		if iconButton(c, notifyIcon, notifyLabel, components.ButtonSecondary).Clicked() {
-			s.toggleNotifications()
-		}
-		quietLabel := "勿扰开"
-		if !s.app.Mailbox.NotifyPrefs.QuietHours {
-			quietLabel = "勿扰关"
-		}
-		if iconButton(c, iconMoon, quietLabel, components.ButtonSecondary).Clicked() {
-			s.toggleQuietHours()
-		}
-		themeLabel := "深色"
-		if s.dark {
-			themeLabel = "浅色"
-		}
-		if components.Button(c, themeLabel, components.ButtonSecondary).Clicked() {
-			s.dark = !s.dark
-		}
 		if iconButton(c, iconPen, "写邮件", components.ButtonPrimary).Clicked() {
 			if len(s.accounts) == 0 {
 				s.note = "先添加账号再写邮件"
@@ -726,6 +727,8 @@ func (s *uiState) header(c *gui.Context) {
 				s.openCompose(mailbox.DraftInput{AccountID: s.defaultComposeAccount()})
 			}
 		}
+		s.headerOverflow(c)
+		s.windowControls(c)
 	})
 }
 
@@ -879,12 +882,12 @@ func (s *uiState) accountModalView(c *gui.Context, width float32) {
 	}
 	t := c.Theme()
 	gui.Modal(c, &s.accountModal, func() {
-		panelW := float32(720)
+		panelW := float32(780)
 		if width > 0 && width-48 < panelW {
 			panelW = width - 48
 		}
 		stacked := panelW < 560
-		gui.Column(c).Width(panelW).MaxHeight(640).Padding(18).Radius(14).Gap(12).
+		gui.Column(c).Width(panelW).MaxHeight(660).Padding(20).Radius(16).Gap(14).
 			Background(t.Surface).Border(1, t.Border).Children(func() {
 			gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Children(func() {
 				icon(c, iconGear, 17, t.Accent)
@@ -899,6 +902,9 @@ func (s *uiState) accountModalView(c *gui.Context, width float32) {
 			}
 			body.Children(func() {
 				s.accountModalList(c, stacked)
+				if !stacked {
+					gui.Box(c).Width(1).FillHeight().Background(t.Border)
+				}
 				s.accountModalDetail(c, stacked)
 			})
 		})
@@ -911,7 +917,7 @@ func (s *uiState) accountModalList(c *gui.Context, stacked bool) {
 	if stacked {
 		col.FillWidth()
 	} else {
-		col.Width(250)
+		col.Width(264)
 	}
 	col.Children(func() {
 		s.manageRow(c, 0, "", "#8a6d3b", "统一收件箱", "全部账号聚合", s.totalUnread())
@@ -1003,9 +1009,12 @@ func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
 				gui.Text(c, set.Email).FontSize(12).TextColor(t.TextMuted).SingleLine()
 			})
 		})
-		gui.Column(c).Gap(3).Children(func() {
-			gui.Text(c, "状态："+accountStatusText(*v)).FontSize(12)
+		gui.Column(c).Gap(3).Padding(12).Radius(10).Background(t.Background).
+			Border(1, t.Border).Children(func() {
+			gui.Text(c, "状态").FontSize(11).Bold().TextColor(t.TextMuted)
+			gui.Text(c, accountStatusText(*v)).FontSize(12)
 			gui.Text(c, fmt.Sprintf("未读 %d 封 · 凭据 %s", v.Unread, v.Account.SecretMask)).FontSize(12)
+			gui.Text(c, "服务器").FontSize(11).Bold().TextColor(t.TextMuted)
 			gui.Text(c, fmt.Sprintf("IMAP %s:%d · SMTP %s:%d", set.IMAPHost, set.IMAPPort, set.SMTPHost, set.SMTPPort)).
 				FontSize(12).TextColor(t.TextMuted)
 		})
@@ -1051,8 +1060,12 @@ func (s *uiState) accountModalDetail(c *gui.Context, stacked bool) {
 					}
 				})
 			})
-		} else if iconButton(c, iconTrash, "删除账号", components.ButtonOutline).Clicked() {
-			s.pendingDelete = v.Account.ID
+		} else {
+			gui.Box(c).FillWidth().Height(1).Background(t.Border)
+			gui.Text(c, "危险区").FontSize(11).Bold().TextColor(t.Danger)
+			if iconButton(c, iconTrash, "删除账号", components.ButtonOutline).Clicked() {
+				s.pendingDelete = v.Account.ID
+			}
 		}
 	})
 }
@@ -1408,108 +1421,110 @@ func (s *uiState) detailPane(c *gui.Context, narrow bool) {
 			return
 		}
 		m := s.detail
-		gui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			gui.Column(c).FillWidth().Padding(20, 24).Gap(12).Children(func() {
-				if narrow {
-					if iconButton(c, iconBack, "返回列表", components.ButtonSecondary).Clicked() {
-						s.detailOpen = false
-					}
+		gui.Column(c).FillWidth().Padding(16, 24, 0, 24).Gap(10).Children(func() {
+			if narrow {
+				if iconButton(c, iconBack, "返回列表", components.ButtonSecondary).Clicked() {
+					s.detailOpen = false
 				}
-				subject := m.Message.Subject
-				if subject == "" {
-					subject = "（无主题）"
+			}
+			subject := m.Message.Subject
+			if subject == "" {
+				subject = "（无主题）"
+			}
+			gui.Text(c, subject).FontSize(19).Bold()
+			gui.Row(c).FillWidth().Gap(10).AlignItems(gui.Center).Wrap().Children(func() {
+				color := "#8a6d3b"
+				if v := s.accountView(m.AccountID); v != nil {
+					color = v.Color
 				}
-				gui.Text(c, subject).FontSize(19).Bold()
-				gui.Row(c).FillWidth().Gap(10).AlignItems(gui.Center).Wrap().Children(func() {
-					color := "#8a6d3b"
-					if v := s.accountView(m.AccountID); v != nil {
-						color = v.Color
+				glyph := "?"
+				if m.Message.FromName != "" {
+					glyph = strings.ToUpper(m.Message.FromName[:1])
+				} else if m.Message.FromAddr != "" {
+					glyph = strings.ToUpper(m.Message.FromAddr[:1])
+				}
+				avatar(c, glyph, color, 32)
+				gui.Column(c).Grow(1).Gap(0).Children(func() {
+					from := m.Message.FromName
+					if from == "" {
+						from = m.Message.FromAddr
 					}
-					glyph := "?"
-					if m.Message.FromName != "" {
-						glyph = strings.ToUpper(m.Message.FromName[:1])
-					} else if m.Message.FromAddr != "" {
-						glyph = strings.ToUpper(m.Message.FromAddr[:1])
-					}
-					avatar(c, glyph, color, 32)
-					gui.Column(c).Grow(1).Gap(0).Children(func() {
-						from := m.Message.FromName
-						if from == "" {
-							from = m.Message.FromAddr
-						}
-						gui.Text(c, from).Bold().SingleLine()
-						gui.Text(c, fmt.Sprintf("%s · %s · 收至 %s",
-							m.Message.FromAddr,
-							time.UnixMilli(m.Message.DateUnixMilli).Format("2006-01-02 15:04"),
-							m.AccountEmail)).FontSize(12).TextColor(t.TextMuted).SingleLine()
-					})
-					if iconButton(c, iconReply, "回复", components.ButtonSecondary).Clicked() {
-						s.openReply(m, false)
-					}
-					if iconButton(c, iconReplyAll, "全部回复", components.ButtonSecondary).Clicked() {
-						s.openReply(m, true)
-					}
-					if iconButton(c, iconForward, "转发", components.ButtonSecondary).Clicked() {
-						s.openForward(m)
-					}
+					gui.Text(c, from).Bold().SingleLine()
+					gui.Text(c, fmt.Sprintf("%s · %s · 收至 %s",
+						m.Message.FromAddr,
+						time.UnixMilli(m.Message.DateUnixMilli).Format("2006-01-02 15:04"),
+						m.AccountEmail)).FontSize(12).TextColor(t.TextMuted).SingleLine()
 				})
-				s.detailOps(c, m)
-				if m.Message.RemoteImages {
-					gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
-						Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).
-						Children(func() {
-							label := "已拦截远程图片（防追踪像素）"
-							if m.Message.ImagesAllowed {
-								label = "已放行远程图片（文本视图不加载图片）"
-							}
-							icon(c, iconShield, 15, t.Accent)
-							gui.Text(c, label).FontSize(12).Grow(1)
-							btn := "显示图片"
-							if m.Message.ImagesAllowed {
-								btn = "重新拦截"
-							}
-							if components.Button(c, btn, components.ButtonSecondary).Clicked() {
-								_ = s.app.Mailbox.SetImagesAllowed(context.Background(),
-									m.ID, !m.Message.ImagesAllowed)
-								s.refresh()
-							}
-						})
-				}
-				body := m.Message.BodyText
-				switch {
-				case s.bodyLoading && !m.Message.BodyFetched:
-					body = "正文拉取中…"
-				case !m.Message.BodyFetched:
-					body = "（正文尚未拉取，联网后自动补齐；已同步邮件断网可读）"
-				case strings.TrimSpace(body) == "":
-					body = "（无正文）"
-				}
-				gui.Text(c, body).FillWidth()
-				if len(m.Message.Links) > 0 {
-					gui.Column(c).FillWidth().Gap(4).Children(func() {
-						gui.Text(c, "链接（真实域名）").FontSize(12).Bold()
-						for _, link := range m.Message.Links {
-							label := link.Domain
-							if link.Text != "" && link.Text != link.URL {
-								label = link.Text + " → " + link.Domain
-							}
-							gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
-								icon(c, iconLink, 13, t.TextMuted)
-								gui.Text(c, label).FontSize(12).TextColor(t.TextMuted).Grow(1)
-							})
-						}
-					})
-				}
-				if len(m.Attachments) > 0 {
-					gui.Column(c).FillWidth().Gap(8).Children(func() {
-						gui.Text(c, "附件").FontSize(12).Bold()
-						for _, att := range m.Attachments {
-							s.attachmentCard(c, att)
-						}
-					})
+				if iconButton(c, iconReply, "回复", components.ButtonSecondary).Clicked() {
+					s.openReply(m, false)
 				}
 			})
+			s.detailOps(c, m)
+			if m.Message.RemoteImages {
+				gui.Row(c).FillWidth().Padding(9, 12).Radius(8).Gap(8).
+					Background(t.Background.Mix(t.Accent, 0.14)).AlignItems(gui.Center).
+					Children(func() {
+						label := "已拦截远程图片（防追踪像素）"
+						if m.Message.ImagesAllowed {
+							label = "已放行远程图片"
+						}
+						icon(c, iconShield, 15, t.Accent)
+						gui.Text(c, label).FontSize(12).Grow(1)
+						btn := "显示图片"
+						if m.Message.ImagesAllowed {
+							btn = "重新拦截"
+						}
+						if components.Button(c, btn, components.ButtonSecondary).Clicked() {
+							_ = s.app.Mailbox.SetImagesAllowed(context.Background(),
+								m.ID, !m.Message.ImagesAllowed)
+							s.applyImageRules(!m.Message.ImagesAllowed)
+							s.refresh()
+						}
+					})
+			}
 		})
+		// Body: WebView fills the remaining height and scrolls
+		// itself; plain-text fallback scrolls natively.
+		if s.mailView != nil && !s.plainText {
+			gui.Column(c).Grow(1).FillWidth().Padding(10, 24).Children(func() {
+				s.bodyView(c, m)
+			})
+		} else {
+			gui.Scroll(c).Grow(1).FillWidth().Children(func() {
+				gui.Column(c).FillWidth().Padding(10, 24).Children(func() {
+					s.bodyView(c, m)
+				})
+			})
+		}
+		if len(m.Message.Links) > 0 || len(m.Attachments) > 0 {
+			gui.Scroll(c).FillWidth().MaxHeight(230).Children(func() {
+				gui.Column(c).FillWidth().Padding(4, 24, 16, 24).Gap(8).Children(func() {
+					if len(m.Message.Links) > 0 {
+						gui.Column(c).FillWidth().Gap(4).Children(func() {
+							gui.Text(c, "链接（真实域名）").FontSize(12).Bold()
+							for _, link := range m.Message.Links {
+								label := link.Domain
+								if link.Text != "" && link.Text != link.URL {
+									label = link.Text + " → " + link.Domain
+								}
+								gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
+									icon(c, iconLink, 13, t.TextMuted)
+									gui.Text(c, label).FontSize(12).TextColor(t.TextMuted).Grow(1)
+								})
+							}
+						})
+					}
+					if len(m.Attachments) > 0 {
+						gui.Column(c).FillWidth().Gap(8).Children(func() {
+							gui.Text(c, "附件").FontSize(12).Bold()
+							for _, att := range m.Attachments {
+								s.attachmentCard(c, att)
+							}
+						})
+					}
+				})
+			})
+		}
 	})
 }
 

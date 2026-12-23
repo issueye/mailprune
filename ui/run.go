@@ -12,6 +12,9 @@ import (
 )
 
 // Run starts the desktop application and blocks until it quits.
+// The window is frameless with a self-drawn title bar (P11);
+// closing it hides to the system tray unless the user quits from
+// the tray menu or disabled close-to-tray.
 func Run() error {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
@@ -35,12 +38,22 @@ func Run() error {
 			Height:    820,
 			MinWidth:  720,
 			MinHeight: 560,
+			Frameless: true,
 			Content:   gui.View(state.view),
 		})
 		state.win = win
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if state.closeToTray && !state.quitting && state.tray != nil {
+				e.PreventDefault()
+				win.Hide()
+			}
+		})
+		state.setupTray()
+		state.setupWebView(win)
 		// Startup: refresh once the window exists so the unread
 		// badge is set from local state immediately.
 		state.refresh()
+		win.Invalidate()
 	})
 	mygo.App.Run()
 	return nil

@@ -34,44 +34,54 @@ func (s *uiState) checkedIDs() []int64 {
 	return ids
 }
 
-// bulkBar is the multi-select toolbar above the list.
+// bulkBar is the multi-select toolbar above the list: count and
+// mark-read stay visible, the rest lives in the 更多 overflow menu
+// so the bar never overflows the list pane (P11).
 func (s *uiState) bulkBar(c *gui.Context) {
 	t := c.Theme()
 	ids := s.checkedIDs()
 	gui.Column(c).FillWidth().Padding(0, 16, 8, 16).Gap(6).Children(func() {
 		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
 			gui.Text(c, fmt.Sprintf("已选 %d 封", len(ids))).FontSize(12).
-				TextColor(t.TextMuted)
+				TextColor(t.TextMuted).Grow(1)
 			if components.Button(c, "已读", components.ButtonSecondary).Clicked() && len(ids) > 0 {
 				s.doOp("已标记已读", func() error {
 					return s.app.Mailbox.MarkSeen(context.Background(), ids, true)
 				})
 			}
-			if components.Button(c, "未读", components.ButtonSecondary).Clicked() && len(ids) > 0 {
-				s.doOp("已标记未读", func() error {
-					return s.app.Mailbox.MarkSeen(context.Background(), ids, false)
-				})
-			}
-			if components.Button(c, "星标", components.ButtonSecondary).Clicked() && len(ids) > 0 {
-				s.doOp("已星标", func() error {
-					return s.app.Mailbox.SetFlagged(context.Background(), ids, true)
-				})
-			}
-			if components.Button(c, "归档所选", components.ButtonSecondary).Clicked() && len(ids) > 0 {
-				s.doOp("已归档", func() error {
-					return s.app.Mailbox.ArchiveMessages(context.Background(), ids)
-				})
-				s.checked = map[int64]bool{}
-			}
-			if components.Button(c, "删除所选", components.ButtonSecondary).Clicked() && len(ids) > 0 {
-				s.doOp("已删除", func() error {
-					return s.app.Mailbox.DeleteMessages(context.Background(), ids)
-				})
-				s.checked = map[int64]bool{}
-			}
+			more := iconButton(c, iconMore, "批量操作", components.ButtonSecondary)
+			more.PopoverMenuButton(func(m *gui.Menu) {
+				if m.Item("未读").Disabled(len(ids) == 0).Chosen() {
+					s.doOp("已标记未读", func() error {
+						return s.app.Mailbox.MarkSeen(context.Background(), ids, false)
+					})
+				}
+				if m.Item("星标").Disabled(len(ids) == 0).Chosen() {
+					s.doOp("已星标", func() error {
+						return s.app.Mailbox.SetFlagged(context.Background(), ids, true)
+					})
+				}
+				if m.Item("归档所选").Disabled(len(ids) == 0).Chosen() {
+					s.doOp("已归档", func() error {
+						return s.app.Mailbox.ArchiveMessages(context.Background(), ids)
+					})
+					s.checked = map[int64]bool{}
+				}
+				if s.viewAccountID != 0 {
+					if m.Item("移动到…").Disabled(len(ids) == 0).Chosen() {
+						s.showBulkMove = true
+					}
+				}
+				m.Separator()
+				if m.Item("删除所选").Danger().Disabled(len(ids) == 0).Chosen() {
+					s.doOp("已删除", func() error {
+						return s.app.Mailbox.DeleteMessages(context.Background(), ids)
+					})
+					s.checked = map[int64]bool{}
+				}
+			}, gui.PopoverMenuButtonOptions{At: gui.AnchorBottomEnd, Self: gui.AnchorTopEnd})
 		})
-		// Bulk move targets only make sense within one account.
-		if s.viewAccountID != 0 && len(ids) > 0 {
+		if s.viewAccountID != 0 && len(ids) > 0 && s.showBulkMove {
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
 				icon(c, iconMove, 14, t.TextMuted)
 				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
@@ -81,6 +91,7 @@ func (s *uiState) bulkBar(c *gui.Context) {
 							context.Background(), ids, f.Folder.Name)
 					})
 					s.checked = map[int64]bool{}
+					s.showBulkMove = false
 				})
 			})
 		}
@@ -88,9 +99,9 @@ func (s *uiState) bulkBar(c *gui.Context) {
 }
 
 // detailOps is the operation row under the detail header: seen/star
-// toggles, archive, delete (two-step), and move targets.
+// stay visible, reply-all/forward/archive/move/delete live in the
+// 更多 overflow menu (P11). Delete stays two-step inline.
 func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
-	t := c.Theme()
 	gui.Column(c).FillWidth().Gap(6).Children(func() {
 		gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Wrap().Children(func() {
 			seenLabel := "标为已读"
@@ -113,20 +124,46 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 						[]int64{m.ID}, !m.Message.Flagged)
 				})
 			}
-			if m.FolderSpecial != mail.SpecialArchive {
-				if iconButton(c, iconArchive, "归档", components.ButtonSecondary).Clicked() {
-					s.doOp("已归档", func() error {
-						return s.app.Mailbox.ArchiveMessages(
-							context.Background(), []int64{m.ID})
-					})
+			more := iconButton(c, iconMore, "更多操作", components.ButtonSecondary)
+			more.PopoverMenuButton(func(menu *gui.Menu) {
+				if menu.Item("全部回复").Chosen() {
+					s.openReply(m, true)
 				}
-			}
-			deleteLabel := "删除"
-			if m.FolderSpecial == mail.SpecialTrash {
-				deleteLabel = "彻底删除"
-			}
+				if menu.Item("转发").Chosen() {
+					s.openForward(m)
+				}
+				menu.Separator()
+				if m.FolderSpecial != mail.SpecialArchive {
+					if menu.Item("归档").Chosen() {
+						s.doOp("已归档", func() error {
+							return s.app.Mailbox.ArchiveMessages(
+								context.Background(), []int64{m.ID})
+						})
+					}
+				}
+				if len(s.moveTargets) > 0 {
+					if menu.Item("移动到…").Chosen() {
+						s.showMovePicker = true
+					}
+				}
+				plainLabel := "纯文本视图"
+				if s.plainText {
+					plainLabel = "富文本视图"
+				}
+				if menu.Item(plainLabel).Checked(s.plainText).Chosen() {
+					s.plainText = !s.plainText
+				}
+				menu.Separator()
+				deleteLabel := "删除"
+				if m.FolderSpecial == mail.SpecialTrash {
+					deleteLabel = "彻底删除"
+				}
+				if menu.Item(deleteLabel).Danger().Chosen() {
+					s.confirmMsgDelete = m.ID
+				}
+			}, gui.PopoverMenuButtonOptions{At: gui.AnchorBottomEnd, Self: gui.AnchorTopEnd})
 			if s.confirmMsgDelete == m.ID {
-				gui.Text(c, "确认？").FontSize(12)
+				gui.Text(c, "确认删除？").FontSize(12)
 				if components.Button(c, "确认删除", components.ButtonPrimary).Clicked() {
 					s.doOp("已删除", func() error {
 						return s.app.Mailbox.DeleteMessages(
@@ -136,11 +173,10 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 				if components.Button(c, "取消", components.ButtonSecondary).Clicked() {
 					s.confirmMsgDelete = 0
 				}
-			} else if iconButton(c, iconTrash, deleteLabel, components.ButtonOutline).Clicked() {
-				s.confirmMsgDelete = m.ID
 			}
 		})
-		if len(s.moveTargets) > 0 {
+		if s.showMovePicker && len(s.moveTargets) > 0 {
+			t := c.Theme()
 			gui.Row(c).FillWidth().Gap(6).AlignItems(gui.Center).Children(func() {
 				icon(c, iconMove, 14, t.TextMuted)
 				gui.Text(c, "移动到").FontSize(12).TextColor(t.TextMuted)
@@ -149,6 +185,7 @@ func (s *uiState) detailOps(c *gui.Context, m *mailbox.Message) {
 						return s.app.Mailbox.MoveMessages(
 							context.Background(), []int64{m.ID}, f.Folder.Name)
 					})
+					s.showMovePicker = false
 				})
 			})
 		}

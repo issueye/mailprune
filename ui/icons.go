@@ -52,6 +52,11 @@ var (
 	iconBack     = svgIcon(`<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>`)
 	iconLayers   = svgIcon(`<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>`)
 	iconMail     = svgIcon(`<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>`)
+	iconMore     = svgIcon(`<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>`)
+	iconMinus    = svgIcon(`<path d="M5 12h14"/>`)
+	iconSquare   = svgIcon(`<rect x="5" y="5" width="14" height="14" rx="2"/>`)
+	iconRestore  = svgIcon(`<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>`)
+	iconText     = svgIcon(`<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>`)
 	iconMove     = svgIcon(`<path d="M5 9l-3 3 3 3"/><path d="M9 5l3-3 3 3"/><path d="M15 19l-3 3-3-3"/><path d="M19 9l3 3-3 3"/><path d="M2 12h20"/><path d="M12 2v20"/>`)
 )
 

@@ -363,14 +363,14 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 		if m.BodyFetched {
 			links := []byte("[]")
 			if _, err := tx.Exec(`INSERT INTO message_bodies
-				(message_id, text_plain, remote_images, links_json, fetched_at, body_version)
-				VALUES (?, ?, ?, ?, ?, ?)
+				(message_id, text_plain, text_html, remote_images, links_json, fetched_at, body_version)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(message_id) DO UPDATE SET
-					text_plain=excluded.text_plain,
+					text_plain=excluded.text_plain, text_html=excluded.text_html,
 					remote_images=excluded.remote_images,
 					links_json=excluded.links_json, fetched_at=excluded.fetched_at,
 					body_version=excluded.body_version`,
-				messageID, m.BodyText, boolToInt(m.RemoteImages), string(links),
+				messageID, m.BodyText, m.BodyHTML, boolToInt(m.RemoteImages), string(links),
 				time.Now().UnixMilli(), currentBodyVersion); err != nil {
 				return err
 			}
@@ -477,7 +477,7 @@ func (s *Store) ApplyFolderSync(accountID, folderID int64, sync mail.FolderSync)
 const messageDetailColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
 	m.uid, m.message_id, m.subject, m.from_name, m.from_addr,
 	m.reply_to_name, m.reply_to_addr, m.to_addrs,
-	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
+	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, COALESCE(b.text_plain, ''), COALESCE(b.text_html, ''), COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
 	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
 	COALESCE(b.links_json, '[]'), m.seen, m.flagged,
 	m.has_attachments, m.size`
@@ -485,7 +485,7 @@ const messageDetailColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, 
 const messageSummaryColumns = `m.id, m.account_id, a.email, m.folder_id, f.name, f.special,
 	m.uid, m.message_id, m.subject, m.from_name, m.from_addr,
 	m.reply_to_name, m.reply_to_addr, m.to_addrs,
-	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, '', COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
+	m.cc_addrs, m.bcc_addrs, m.references_hdr, m.date_ms, m.snippet, '', '', COALESCE(b.fetched_at, 0), COALESCE(b.body_version, 0),
 	COALESCE(b.remote_images, 0), COALESCE(b.images_allowed, 0),
 	'[]', m.seen, m.flagged,
 	m.has_attachments, m.size`
@@ -500,7 +500,7 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 		&m.FolderSpecial, &m.Message.UID, &m.Message.MessageID, &m.Message.Subject,
 		&m.Message.FromName, &m.Message.FromAddr,
 		&m.Message.ReplyToName, &m.Message.ReplyToAddr, &m.Message.ToAddrs,
-		&m.Message.CcAddrs, &m.Message.BccAddrs, &m.Message.References, &m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText,
+		&m.Message.CcAddrs, &m.Message.BccAddrs, &m.Message.References, &m.Message.DateUnixMilli, &m.Message.Snippet, &m.Message.BodyText, &m.Message.BodyHTML,
 		&fetchedAt, &bodyVersion, &remote, &allowed, &links, &seen, &flagged, &hasAtt,
 		&m.Message.Size)
 	if errors.Is(err, sql.ErrNoRows) {

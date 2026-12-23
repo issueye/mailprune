@@ -767,7 +767,7 @@ func bodyFromBuffer(buf *imapclient.FetchMessageBuffer) (mail.BodyContent, []mai
 		// store reconciles stale attachment rows away.
 		m.Attachments = []mail.Attachment{}
 	}
-	return mail.BodyContent{Text: m.BodyText, RemoteImages: m.RemoteImages,
+	return mail.BodyContent{Text: m.BodyText, HTML: m.BodyHTML, RemoteImages: m.RemoteImages,
 			Links: m.Links, References: m.References, ToAddrs: m.ToAddrs,
 			CcAddrs: m.CcAddrs, BccAddrs: m.BccAddrs,
 			ReplyToName: m.ReplyToName, ReplyToAddr: m.ReplyToAddr},
@@ -1054,13 +1054,17 @@ func parseBody(m *mail.Message, raw []byte) {
 	}
 	walk(entity, "")
 	m.HasAttachments = len(m.Attachments) > 0
+	if len(htmlParts) > 0 {
+		joined := strings.Join(htmlParts, "\n")
+		m.BodyHTML = joined
+		m.RemoteImages = remoteImageRe.MatchString(joined)
+		m.Links = extractLinks(joined)
+		if len(textParts) == 0 {
+			m.BodyText = htmlToText(joined)
+		}
+	}
 	if len(textParts) > 0 {
 		m.BodyText = strings.TrimSpace(strings.Join(textParts, "\n"))
-	} else if len(htmlParts) > 0 {
-		joined := strings.Join(htmlParts, "\n")
-		m.RemoteImages = remoteImageRe.MatchString(joined)
-		m.BodyText = htmlToText(joined)
-		m.Links = extractLinks(joined)
 	}
 	if len(m.Links) == 0 && m.BodyText != "" {
 		m.Links = extractTextLinks(m.BodyText)

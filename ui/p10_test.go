@@ -40,7 +40,16 @@ func TestAccountModalAndMoveDropdown(t *testing.T) {
 	tt := gui.NewTester(state.view, 1240, 820)
 	tt.Frame()
 
-	// Detail shows the move dropdown, not a row of folder buttons.
+	// Move-to lives in the detail overflow menu (P11); picking it
+	// reveals the folder dropdown, not a row of folder buttons.
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("open overflow: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if err := tt.Click("移动到…"); err != nil {
+		t.Fatalf("pick move: %v; texts: %v", err, tt.Texts())
+	}
+	tt.Frame()
 	if !tt.HasText("移动到") || !tt.HasText("选择文件夹") {
 		t.Fatalf("move dropdown missing; texts: %v", tt.Texts())
 	}

@@ -11,10 +11,10 @@ import (
 	"github.com/learningdog1/mailprune/internal/mail"
 )
 
-// currentBodyVersion stamps bodies parsed with charset transcoding
-// and BODYSTRUCTURE part numbering. Older bodies (version 0, fetched_at
-// cleared by migration v7) refetch progressively and on open.
-const currentBodyVersion = 1
+// currentBodyVersion stamps bodies parsed with charset transcoding,
+// BODYSTRUCTURE part numbering and raw HTML capture (P11). Older
+// bodies refetch progressively and on open.
+const currentBodyVersion = 2
 
 // Attachment is one stored attachment: metadata plus download state.
 // StoragePath is relative to the attachments directory (content
@@ -184,13 +184,14 @@ func (s *Store) SaveBody(messageID int64, body mail.BodyContent, attachments []m
 		links = []byte("[]")
 	}
 	if _, err := tx.Exec(`INSERT INTO message_bodies
-		(message_id, text_plain, remote_images, links_json, fetched_at, body_version)
-		VALUES (?, ?, ?, ?, ?, ?)
+		(message_id, text_plain, text_html, remote_images, links_json, fetched_at, body_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
-			text_plain=excluded.text_plain, remote_images=excluded.remote_images,
+			text_plain=excluded.text_plain, text_html=excluded.text_html,
+			remote_images=excluded.remote_images,
 			links_json=excluded.links_json, fetched_at=excluded.fetched_at,
 			body_version=excluded.body_version`,
-		messageID, body.Text, boolToInt(body.RemoteImages), string(links),
+		messageID, body.Text, body.HTML, boolToInt(body.RemoteImages), string(links),
 		time.Now().UnixMilli(), currentBodyVersion); err != nil {
 		return fmt.Errorf("store: save body: %w", err)
 	}

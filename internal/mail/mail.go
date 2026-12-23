@@ -102,7 +102,10 @@ type Link struct {
 // BodyContent is one fetched body: plain text (HTML converted), whether
 // remote images were blocked, and the links it carries.
 type BodyContent struct {
-	Text         string
+	Text string
+	// HTML is the raw text/html part (unsanitized; the UI sanitizes
+	// before rendering in the WebView), empty for plain-text mail.
+	HTML         string
 	RemoteImages bool
 	Links        []Link
 	// References and the address headers ride along from the raw
@@ -135,10 +138,13 @@ type Message struct {
 	BccAddrs    string
 	// References is the space-separated Message-ID chain from the
 	// References header, angle brackets kept, for reply threading.
-	References     string
-	DateUnixMilli  int64
-	Snippet        string
-	BodyText       string
+	References    string
+	DateUnixMilli int64
+	Snippet       string
+	BodyText      string
+	// BodyHTML is the raw HTML part for WebView rendering; filled
+	// only in detail queries, like BodyText.
+	BodyHTML       string
 	BodyFetched    bool
 	RemoteImages   bool
 	ImagesAllowed  bool
