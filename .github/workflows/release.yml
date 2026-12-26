@@ -1,5 +1,26 @@
 name: Release
 
+# P23: two release shapes, decided by signing readiness — never a
+# fake signed release.
+#
+# Signed (mygo.json has updates.publicKey + updates.github AND the
+# MYGO_UPDATER_PRIVATE_KEY secret exists): each platform builds with
+# `go tool mygo build -upload`, producing installers plus signed
+# update archives/deltas and update-<platform>.json manifests on a
+# DRAFT GitHub Release. Publishing the draft makes it the latest
+# release, which installed apps check for updates
+# (docs/08-auto-update.md).
+#
+# Unsigned (key or publicKey missing): falls back to the pre-P23
+# shape — six single binaries + SHA256SUMS, published directly —
+# and says so in the job summary and release notes. Such a release
+# carries no update manifest; installed apps cannot auto-update
+# to it.
+#
+# Either way the tag must be v<version> with version from
+# mygo.json (== internal/version, guarded by its test), or nothing
+# builds.
+
 on:
   push:
     tags: ["v*"]
@@ -8,7 +29,49 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.signing.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches version
+        id: version
+        run: |
+          version="$(jq -r .version mygo.json)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME != v$version (mygo.json); bump mygo.json + internal/version first"
+            exit 1
+          fi
+          grep -q "Version = \"$version\"" internal/version/version.go || {
+            echo "::error::internal/version default != $version"; exit 1; }
+          grep -q "^## $version" CHANGELOG.md || {
+            echo "::error::CHANGELOG.md has no ## $version section (update window shows it)"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Decide signed vs unsigned release
+        id: signing
+        env:
+          # Presence only; the value is never printed.
+          HAS_SECRET: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY != '' }}
+        run: |
+          pub="$(jq -r '.updates.publicKey // empty' mygo.json)"
+          gh="$(jq -r '.updates.github // empty' mygo.json)"
+          if [ "$HAS_SECRET" = "true" ] && [ -n "$pub" ] && [ -n "$gh" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Signed release: mygo build -upload with update manifests." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Unsigned release (no auto-update)"
+              echo "Signing not ready (secret present: $HAS_SECRET, mygo.json publicKey set: $([ -n "$pub" ] && echo yes || echo no), github set: $([ -n "$gh" ] && echo yes || echo no))."
+              echo "Publishing plain binaries + SHA256SUMS only; installed apps cannot auto-update to this release. See docs/08-auto-update.md."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::signing not ready; unsigned release without update manifests"
+          fi
+
+  test:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,17 +79,82 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: go test
-        run: go test ./... -count=1
+      - run: go test ./... -count=1
+
+  # Signed path: draft first so parallel platform builds upload to
+  # the same release, then publish the draft manually after review.
+  draft-release:
+    needs: [check, test]
+    if: needs.check.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+
+  build-signed:
+    needs: [check, draft-release]
+    if: needs.check.outputs.signed == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS signing/dmg need a macOS runner; Ubuntu cross-builds
+          # Windows (NSIS installer) and Linux.
+          - { name: macOS, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64,windows/arm64" }
+          - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install NSIS, for the Windows installers
+        if: matrix.name == 'Windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+      - name: Build and upload signed updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          # mygo build injects its own packageVersion; mirror the
+          # version into internal/version for --version output.
+          MYGO_LDFLAGS: >-
+            -X github.com/learningdog1/mailprune/internal/version.Version=${{ needs.check.outputs.version }}
+            -X github.com/learningdog1/mailprune/internal/version.Commit=${{ github.sha }}
+        run: go tool mygo build -platform "${{ matrix.platform }}" -upload
+
+  # Unsigned fallback: the pre-P23 shape, published directly and
+  # labelled as carrying no update manifest.
+  build-unsigned:
+    needs: [check, test]
+    if: needs.check.outputs.signed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Build release binaries
-        run: bash scripts/build.sh "${GITHUB_REF_NAME#v}"
+        run: bash scripts/build.sh "${{ needs.check.outputs.version }}"
       - name: Checksums
         working-directory: dist
         run: sha256sum mailprune-* > SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (unsigned, no update manifest)
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/mailprune-*
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          body: |
+            > [!WARNING]
+            > Unsigned build without an update manifest: installed apps cannot auto-update to this release. Download manually. See docs/08-auto-update.md.
