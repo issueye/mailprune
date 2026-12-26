@@ -109,6 +109,16 @@ func (s *uiState) headerOverflow(c *gui.Context) {
 		if m.Item("账号管理").Chosen() {
 			s.accountModal = true
 		}
+		m.Separator()
+		// Auto-update (P21): manual check opens the updater
+		// plugin's window (new version / up to date / failure
+		// all stated there); the toggle is its preference.
+		if m.Item(updateCheckLabel()).Chosen() {
+			checkForUpdates()
+		}
+		if m.Item("自动检查更新").Checked(automaticUpdateChecks()).Chosen() {
+			toggleAutomaticUpdateChecks()
+		}
 	}, gui.PopoverMenuButtonOptions{At: gui.AnchorBottomEnd, Self: gui.AnchorTopEnd})
 }
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	updaternative "github.com/egoist/mygo/plugins/updater/native"
 	gui "github.com/egoist/mygo/ui"
 
 	"github.com/learningdog1/mailprune/assets"
@@ -31,6 +33,12 @@ func Run() error {
 	defer a.Close()
 
 	a.Mailbox.Start(context.Background())
+	// Auto-update window (P21, docs/08-auto-update.md): native UI
+	// variant, Chinese texts, app logo. Builds without update
+	// signing never check in the background and say why on a
+	// manual check.
+	mygo.Use(updaternative.New(updater.Options{Icon: assets.LogoPNG, Language: "zh"}))
+	updaterReady.Store(true)
 	state := newUIState(a)
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -54,6 +62,9 @@ func Run() error {
 		})
 		state.setupTray()
 		state.setupWebView(win)
+		// Refresh the overflow menu's update item when a check
+		// finds (or stops offering) a newer version.
+		updater.OnChange(func() { win.Invalidate() })
 		// Startup: refresh once the window exists so the unread
 		// badge is set from local state immediately.
 		state.refresh()
