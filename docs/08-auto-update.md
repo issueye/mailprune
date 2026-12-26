@@ -55,35 +55,27 @@ Release，人工发布草稿后才成为 latest、应用才看得到。
   SHA256SUMS。**这种 Release 没有更新清单，装了旧版的
   应用升不上来**，不会假装可更新。
 
-## 还差维护者三步（密钥，代理不代生成代存）
+## 密钥状态与还差维护者两步
 
-1. 生成签名密钥对（私钥由维护者保管，**绝不进仓库**，
-   `.gitignore` 已挡 `mygo-update.key/.pub`；丢失则已安装
-   应用再也收不到更新，泄露则他人可向用户推送代码）：
+签名密钥对已于 2026-12-26 按维护者批准生成：公钥与更新源
+已写入 `mygo.json`（`updates.publicKey` +
+`updates.github: issueye/mailprune`）并提交；私钥文件交付
+维护者保管（**绝不进仓库**，`.gitignore` 已挡
+`mygo-update.key/.pub`；丢失则已安装应用再也收不到更新，
+泄露则他人可向用户推送代码，勿分享）。
 
-   ```sh
-   go tool mygo keygen   # 默认写到配置目录 mygo/update-keys/
-   ```
+还差维护者两步：
 
-2. 公钥与更新源写入 `mygo.json` 并提交（`publicKey` 为
-   .pub 文件内容）：
-
-   ```json
-   {
-     "version": "0.2.0",
-     "updates": { "publicKey": "…", "github": "issueye/mailprune" }
-   }
-   ```
-
-3. 私钥存入仓库 CI secret 后打标签发版：
+1. 私钥存入仓库 CI secret 后打标签发版：
 
    ```sh
    gh secret set MYGO_UPDATER_PRIVATE_KEY < 路径/mygo-update.key
    git tag v0.2.0 && git push origin v0.2.0
    ```
 
-在此之前构建不带更新：后台不检查，手动点「检查更新…」
-窗口会明示此构建无法自更新，不会静默失败。v0.1.0 的既有
+secret 与标签就绪前，Release 仍走未签名回退形态（无更新
+清单）；带公钥的构建会检查更新，但升不到无清单的 Release。
+v0.1.0 的既有
 Release 资产没有更新清单，老版本升不上来，需手动下载一次
 带更新构建的版本（即签名就绪后的首个版本），之后即可
 自动升级。

@@ -4,5 +4,9 @@
   "main": "./cmd/mail-desktop",
   "name": "MailPrune",
   "slug": "mailprune",
-  "version": "0.2.0"
+  "version": "0.2.0",
+  "updates": {
+    "publicKey": "k+rjihTp6NoGvpkUHZaMdr6cGd++qgc0Hy6ClezQgYU=",
+    "github": "issueye/mailprune"
+  }
 }
