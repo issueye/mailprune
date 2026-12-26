@@ -647,7 +647,7 @@ func (s *uiState) view(c *gui.Context) {
 	narrow := width > 0 && width < 900
 
 	gui.Column(c).FillWidth().FillHeight().Background(t.Background).Children(func() {
-		s.header(c)
+		s.header(c, narrow)
 		hairline(c)
 		if s.notifyBanner != "" {
 			gui.Row(c).FillWidth().Padding(6, 16).Gap(8).AlignItems(gui.Center).
@@ -723,7 +723,8 @@ func (s *uiState) view(c *gui.Context) {
 // header is the self-drawn title bar (frameless window, P11):
 // logo/title, search, sync, compose, overflow menu and window
 // controls on one draggable row; double-click toggles maximize.
-func (s *uiState) header(c *gui.Context) {
+// All header buttons are icon-only (P22), names in tooltips.
+func (s *uiState) header(c *gui.Context, narrow bool) {
 	t := c.Theme()
 	row := gui.Row(c).FillWidth().AlignItems(gui.Center).Gap(8).Padding(6, 8, 6, 16).
 		Background(t.Surface).DragWindow()
@@ -734,7 +735,9 @@ func (s *uiState) header(c *gui.Context) {
 		gui.Image(c, logoBitmap).Size(28, 28).Radius(6).Label("MailPrune")
 		gui.Column(c).Gap(0).Children(func() {
 			gui.Text(c, "MailPrune").FontSize(fontBody).Bold()
-			gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(fontMeta).TextColor(t.TextMuted)
+			if !narrow {
+				gui.Text(c, "本地邮箱 · 数据不出本机").FontSize(fontMeta).TextColor(t.TextMuted)
+			}
 		})
 		gui.Spacer(c)
 		placeholder := "搜索全部账号"
@@ -743,10 +746,14 @@ func (s *uiState) header(c *gui.Context) {
 				placeholder = "搜索 " + v.Account.Settings.Email
 			}
 		}
+		searchWidth := float32(220)
+		if narrow {
+			searchWidth = 150
+		}
 		components.TextBox(c, &s.search, components.TextBoxOptions{LeadingIcon: iconSearch}).
-			Width(220).Placeholder(placeholder).
+			Width(searchWidth).Placeholder(placeholder).
 			Background(t.Background).Border(0, gui.Color{})
-		if iconButton(c, iconSearch, "搜索", components.ButtonGhost).Clicked() {
+		if headerIconButton(c, iconSearch, "搜索", components.ButtonGhost).Clicked() {
 			s.listLimit = pageSize
 			s.searchApplied = strings.TrimSpace(s.search)
 			s.selectedMsg = 0
@@ -754,7 +761,7 @@ func (s *uiState) header(c *gui.Context) {
 			s.refresh()
 		}
 		if s.searchApplied != "" {
-			if components.Button(c, "清除", components.ButtonGhost).Clicked() {
+			if headerIconButton(c, iconX, "清除搜索", components.ButtonGhost).Clicked() {
 				s.listLimit = pageSize
 				s.search, s.searchApplied = "", ""
 				s.refresh()
@@ -764,10 +771,10 @@ func (s *uiState) header(c *gui.Context) {
 		if s.syncing {
 			syncLabel = "同步中…"
 		}
-		if iconButton(c, iconSync, syncLabel, components.ButtonGhost).Clicked() {
+		if headerIconButton(c, iconSync, syncLabel, components.ButtonGhost).Clicked() {
 			s.syncNow()
 		}
-		if iconButton(c, iconPen, "写邮件", components.ButtonPrimary).Clicked() {
+		if headerIconButton(c, iconPen, "写邮件", components.ButtonPrimary).Clicked() {
 			if len(s.accounts) == 0 {
 				s.note = "先添加账号再写邮件"
 			} else {

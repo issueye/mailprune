@@ -98,3 +98,16 @@ func iconButton(c *gui.Context, svg *gui.SVG, label string, variant components.B
 	})
 	return b
 }
+
+// headerIconButton is a header button showing only its SVG icon
+// (P22): no visible text, the label lives in the tooltip and the
+// accessible name.
+func headerIconButton(c *gui.Context, svg *gui.SVG, label string, variant components.ButtonVariant) gui.Element {
+	b := components.Button(c, "", variant)
+	b.Label(label)
+	b.Tooltip(label)
+	b.Children(func() {
+		gui.Icon(c, svg).Size(18, 18)
+	})
+	return b
+}

@@ -43,7 +43,7 @@ func (s *uiState) windowControls(c *gui.Context) {
 		{iconX, "关闭窗口", func() { s.requestClose() }},
 	} {
 		ctl := ctl
-		b := gui.ButtonBase(c).Label(ctl.label).Padding(6, 10).Radius(6)
+		b := gui.ButtonBase(c).Label(ctl.label).Tooltip(ctl.label).Padding(6, 10).Radius(6)
 		if b.Hovered() {
 			b.Background(t.SurfaceHover)
 		}
@@ -73,7 +73,7 @@ func (s *uiState) requestClose() {
 // hours, theme and close-to-tray switches live here so the bar
 // itself never overflows.
 func (s *uiState) headerOverflow(c *gui.Context) {
-	more := iconButton(c, iconMore, "更多设置", components.ButtonGhost)
+	more := headerIconButton(c, iconMore, "更多设置", components.ButtonGhost)
 	more.PopoverMenuButton(func(m *gui.Menu) {
 		notifyLabel := "通知开"
 		if !s.app.Mailbox.NotifyPrefs.Enabled {

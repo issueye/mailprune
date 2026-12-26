@@ -41,7 +41,7 @@ func TestP16ChromeFixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(raw)
-	if !strings.Contains(src, "s.header(c)\n\t\thairline(c)") {
+	if !strings.Contains(src, "s.header(c, narrow)\n\t\thairline(c)") {
 		t.Fatal("header bottom hairline missing")
 	}
 	if !strings.Contains(src, "s.rail(c, narrow || s.railCollapsed)\n\t\t\tvHairline(c)") {
